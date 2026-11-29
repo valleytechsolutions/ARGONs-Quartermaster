@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1
+
+Made from testing on a real Argon POD.
+
+- Gold shows as gold. The screen takes its colours in blue-green-red order, so 1.3.0 showed the gold as blue. **Screen colours** in Settings now swaps back only if your screen needs it.
+- No more touch pads along the bottom. The four buttons do the navigating, and every screen uses the full 320×240: the wardrive list shows twice as many networks, and Settings, Logs, Recon, the alert lists, aircraft and nodes show more lines.
+- A slim line along the bottom says what K3 and K2 do on each screen, and when holding K3 has more.
+- Tap a line to choose it, tap it again to open it, and hold a finger anywhere for More.
+- Questions such as "Stop the wardrive?" sit in the middle of the screen.
+
 ## 1.3.0
 
 The first release of ARGON's Quartermaster, Quartermaster 1.3.0 made for the Argon POD 2.8" display module on a Raspberry Pi Zero 2 W.

@@ -14,7 +14,7 @@ import time
 from contextlib import ExitStack
 
 from . import icons, recon_screens, screens
-from .gfx import (AMBER, BG, FAINT, GOLD, GOLD_DIM, GOLD_INK, GREEN, H, LINE, MUTED, RED, STATUS_H, SURFACE,
+from .gfx import (AMBER, BG, FAINT, FOOTER_H, GOLD, GOLD_DIM, GOLD_INK, GREEN, H, LINE, MUTED, RED, STATUS_H, SURFACE,
                   SURFACE_2, TEXT, W, Canvas, font)
 from .keys import EVENT, EV_KEY, EvdevInput, Key
 
@@ -45,9 +45,8 @@ BACK_HOLD, DOUBLE_PRESS, OK_HOLD = 0.7, 0.4, 0.6
 DEFAULT_TOUCH = (0.0, 319 / 3585, -115 * 319 / 3585, -239 / 3710, 0.0, 3865 * 239 / 3710)
 TARGETS = ((32, 32), (288, 32), (288, 208), (32, 208))
 
-DOCK_TOP = 155
-DOCK = ("back", "up", "down", "ok", "more")
-PAD_W = WIDTH // len(DOCK)
+ACTION_TOP, ACTION_STEP = STATUS_H + 6, 40
+ACTION_ROWS = (HEIGHT - FOOTER_H - ACTION_TOP) // ACTION_STEP
 
 LAYERS = {
     "abc": ("1234567890\b", "qwertyuiop-", "asdfghjkl._", "\x0ezxcvbnm@ \n"),
@@ -119,7 +118,7 @@ class ArgonDisplay:
 
     def orient(self):
         mode = MADCTL_MV | MADCTL_MY | MADCTL_MX if self.flipped else MADCTL_MV
-        self.command(0x36, (mode | (MADCTL_BGR if self.swap_colours else 0),))
+        self.command(0x36, (mode | (0 if self.swap_colours else MADCTL_BGR),))
         self._last = None
 
     def configure(self, flipped, swap_colours):
@@ -448,30 +447,9 @@ def fit(raws, spots):
     return matrix
 
 
-def pad_at(x):
-    return DOCK[max(0, min(len(DOCK) - 1, int(x) // PAD_W))]
-
-
-def arrow(c, cx, cy, size, up, color):
-    h = size * 0.6
-    points = [(cx - size / 2, cy + h / 2), (cx + size / 2, cy + h / 2), (cx, cy - h / 2)] if up else \
-        [(cx - size / 2, cy - h / 2), (cx + size / 2, cy - h / 2), (cx, cy + h / 2)]
-    c.draw.polygon(points, fill=color)
-
-
-def chevron(c, cx, cy, size, color, width=4):
-    c.draw.line([(cx + size / 3, cy - size / 2), (cx - size / 3, cy), (cx + size / 3, cy + size / 2)], fill=color,
-                width=width, joint="curve")
-
-
-def dots(c, cx, cy, color):
-    for dx in (-10, 0, 10):
-        c.draw.ellipse((cx + dx - 3, cy - 3, cx + dx + 3, cy + 3), fill=color)
-
-
 class ArgonUI:
-    """Quartermaster's menus made for the Argon POD: an icon menu to tap, every screen at full size above a row of
-    thumb-sized pads (Back, up, down, OK, more), the four buttons, and an on-screen keyboard."""
+    """Quartermaster's menus made for the Argon POD: an icon menu to tap, every screen laid out for the full 320x240,
+    the four buttons, and an on-screen keyboard."""
 
     argon = True
     size = WIDTH
@@ -485,7 +463,6 @@ class ArgonUI:
         self.actions, self.index, self.first = [], 0, 0
         self.layer, self.cell = "abc", 0
         self.calibration = []
-        self.pressed, self.pressed_at = None, 0.0
         self.content = None
 
     @property
@@ -568,9 +545,6 @@ class ArgonUI:
         else:
             self.send(chosen, app)
 
-    def mark(self, pad):
-        self.pressed, self.pressed_at = pad, time.monotonic()
-
     def handle(self, key, app):
         screen = app.screen
         self.sync(screen)
@@ -623,23 +597,13 @@ class ArgonUI:
         count = len(self.actions)
         if isinstance(key, Touch):
             x, y = self.point(key.raw)
-            if y >= DOCK_TOP:
-                pad = pad_at(x)
-                self.mark(pad)
-                if key.held and key.repeat and pad not in ("up", "down"):
-                    return True
-                if pad == "back":
-                    self.mode = ""
-                elif pad in ("up", "down"):
-                    self.index = (self.index + (1 if pad == "down" else -1)) % count
-                elif pad == "ok" and not key.held:
-                    self.run_action(app, self.index)
-                return True
             if key.held:
                 return True
-            row = (y - 24) // 40
-            if 0 <= row < 3 and self.first + row < count:
+            row = (y - ACTION_TOP) // ACTION_STEP
+            if y >= ACTION_TOP and row < ACTION_ROWS and self.first + row < count:
                 self.run_action(app, self.first + row)
+            elif y >= HEIGHT - FOOTER_H or y < STATUS_H:
+                self.mode = ""
             return True
         if name in ("ARGON_PREV", "UP"):
             self.index = (self.index - 1) % count
@@ -665,27 +629,9 @@ class ArgonUI:
                 screen.index = tile
                 app.open(screen.TILES[tile][1])
             return True
-        if y >= DOCK_TOP:
-            pad = pad_at(x)
-            self.mark(pad)
-            if pad in ("up", "down"):
-                self.send("UP" if pad == "up" else "DOWN", app, key.repeat)
-            elif key.repeat:
-                pass
-            elif pad == "back":
-                if key.held:
-                    self.go_home(app)
-                else:
-                    self.send("ESC", app)
-            elif pad == "ok":
-                if key.held:
-                    self.open_actions(app)
-                else:
-                    self.send("ENTER", app)
-            elif pad == "more" and not key.held:
-                self.open_actions(app)
-            return True
         if key.held:
+            if not key.repeat and not isinstance(app.stack[-1], screens.Modal):
+                self.open_actions(app)
             return True
         banner = self.banner_box(app)
         if banner and banner[0] <= y <= banner[1]:
@@ -715,7 +661,7 @@ class ArgonUI:
     @staticmethod
     def confirm_choice(screen, x, y):
         labels = screen.labels
-        x0, y0, x1, y1 = (36, 32, W - 36, 136) if len(labels) == 2 else (8, 32, W - 8, 136)
+        x0, y0, x1, y1 = screen.box()
         if not y1 - 32 <= y <= y1:
             return None
         width = (x1 - x0 - 24 - 6 * (len(labels) - 1)) // len(labels)
@@ -843,13 +789,13 @@ class ArgonUI:
                 c.draw.ellipse((x + w - 14, y + 7, x + w - 7, y + 14), fill=color)
 
     def classic(self, app, shown, under_image=None):
-        """The full Quartermaster screen, 320x170, as the CardputerZero draws it, with its key line left out."""
+        """The full Quartermaster screen at 320x240, with the button line in place of the CardputerZero keys."""
         top = app.stack[-1]
         modal = isinstance(top, screens.Modal)
         under = next(s for s in reversed(app.stack) if not isinstance(s, screens.Modal))
-        c = Canvas()
+        c = Canvas((WIDTH, HEIGHT))
         if under_image is not None:
-            c.image.paste(under_image.crop((0, 0, W, H)), (0, 0))
+            c.image.paste(under_image, (0, 0))
         else:
             if under.chrome:
                 app.status_bar(c, under)
@@ -862,13 +808,9 @@ class ArgonUI:
         if modal:
             c.image.paste(app._shade, (0, 0), app._shade)
             top.render(c, app)
-        if app.toast_text and time.monotonic() < app.toast_until:
-            f = font("bold", 10)
-            width = min(W - 16, int(c.text_width(app.toast_text, f)) + 24)
-            x, y = (W - width) // 2, DOCK_TOP - 24
-            c.rect((x, y, x + width, y + 18), fill=SURFACE, outline=app.toast_color, radius=9)
-            c.text_center(W // 2, y + 3, c.fit(app.toast_text, width - 16, f), f, app.toast_color)
-        return c.image.crop((0, 0, W, DOCK_TOP))
+        self.buttons(c, [("K3", self.hint(app, "OK", "")), ("K2", self.hint(app, "Esc", "Back"))],
+                     more=bool(self.options(app)))
+        return self.with_toast(c, app)
 
     def hint(self, app, wanted, fallback):
         for key, label in app.screen.hints(app):
@@ -876,48 +818,33 @@ class ArgonUI:
                 return label
         return fallback
 
-    def dock(self, c, app, labels=None, more=True):
-        y0 = DOCK_TOP
-        c.rect((0, y0, WIDTH - 1, HEIGHT - 1), fill=BG)
-        c.line((0, y0, WIDTH, y0), fill=LINE)
-        labels = labels or {}
-        lit = self.pressed if time.monotonic() - self.pressed_at < 0.18 else None
-        small = font("ui", 9)
-        for i, pad in enumerate(DOCK):
-            x = i * PAD_W
-            enabled = more or pad != "more"
-            fill = GOLD_DIM if lit == pad else SURFACE_2 if pad in ("back", "ok") else SURFACE
-            c.rect((x + 3, y0 + 4, x + PAD_W - 4, HEIGHT - 4), fill=fill, outline=GOLD if pad == "ok" else LINE,
-                   radius=10)
-            cx, cy = x + PAD_W // 2, y0 + 34
-            color = (GOLD if pad in ("back", "ok") else TEXT) if enabled else FAINT
-            if pad == "back":
-                chevron(c, cx, cy, 22, color)
-            elif pad in ("up", "down"):
-                arrow(c, cx, cy, 24, pad == "up", color)
-            elif pad == "ok":
-                c.text_center(cx, cy - 11, "OK", font("bold", 18), color)
-            else:
-                dots(c, cx, cy, color)
-            word = labels.get(pad, "")
-            if word:
-                c.text_center(cx, HEIGHT - 26, c.fit(word, PAD_W - 10, small), small, MUTED if enabled else FAINT)
+    def buttons(self, c, pairs, more=False):
+        y = HEIGHT - FOOTER_H
+        c.rect((0, y, WIDTH, HEIGHT), fill=SURFACE)
+        c.line((0, y, WIDTH, y), fill=LINE)
+        x = 4
+        for key, label in pairs:
+            if label:
+                x += c.keycap(x, y + 3, key, label)
+        if more:
+            c.keycap(x, y + 3, "Hold K3", "More")
 
     def actions_view(self, c, app):
         c.paste(self.status(app, "MORE"), (0, 0))
         count = len(self.actions)
-        self.first = max(0, min(self.index - 1, count - 3))
+        self.first = max(0, min(self.index - 1, count - ACTION_ROWS))
         f = font("bold", 14)
-        for row, (label, _) in enumerate(self.actions[self.first:self.first + 3]):
+        for row, (label, _) in enumerate(self.actions[self.first:self.first + ACTION_ROWS]):
             i = self.first + row
-            y = 24 + row * 40
+            y = ACTION_TOP + row * ACTION_STEP
             selected = i == self.index
-            c.rect((6, y, WIDTH - 7, y + 36), fill=SURFACE_2 if selected else SURFACE,
+            c.rect((6, y, WIDTH - 7, y + ACTION_STEP - 5), fill=SURFACE_2 if selected else SURFACE,
                    outline=GOLD if selected else LINE, radius=8)
             c.text((18, y + 9), label, f, GOLD if selected else TEXT, width=WIDTH - 40)
-        if count > 3:
-            c.text_right(WIDTH - 10, DOCK_TOP - 14, "%d / %d" % (self.index + 1, count), font("mono", 9), MUTED)
-        self.dock(c, app, {"back": "Close", "ok": "Choose"}, more=False)
+        if count > ACTION_ROWS:
+            c.text_right(WIDTH - 6, HEIGHT - FOOTER_H + 3, "%d / %d" % (self.index + 1, count), font("mono", 9),
+                         MUTED)
+        self.buttons(c, [("K1 K4", "Move"), ("K3", "Choose"), ("K2", "Close")])
 
     def keyboard_view(self, c, app, screen):
         c.rect((0, 0, WIDTH, STATUS_H), fill=SURFACE)
@@ -951,7 +878,7 @@ class ArgonUI:
         step = len(self.calibration)
         c.text_center(WIDTH // 2, 96, "Calibrate touch", font("bold", 16), GOLD)
         c.text_center(WIDTH // 2, 120, "Tap the centre of each cross with a fingernail.", font("ui", 10), TEXT)
-        c.text_center(WIDTH // 2, 136, "Target %d of %d · Back button cancels" % (step + 1, len(TARGETS)),
+        c.text_center(WIDTH // 2, 136, "Target %d of %d · K2 cancels" % (step + 1, len(TARGETS)),
                       font("ui", 10), MUTED)
         x, y = TARGETS[min(step, len(TARGETS) - 1)]
         c.draw.ellipse((x - 14, y - 14, x + 14, y + 14), outline=GOLD, width=2)
@@ -985,18 +912,14 @@ class ArgonUI:
             if under is screen:
                 self.content = None
                 return self.with_toast(c, app)
-            c.image.paste(self.classic(app, banners, c.image), (0, 0))
-        else:
-            c.image.paste(self.classic(app, banners), (0, 0))
-        labels = {"back": self.hint(app, "Esc", "Back"), "ok": self.hint(app, "OK", ""), "more": "More"}
-        self.dock(c, app, labels, more=bool(self.options(app)))
-        return c.image
+            return self.classic(app, banners, c.image)
+        return self.classic(app, banners)
 
     def with_toast(self, c, app):
         if app.toast_text and time.monotonic() < app.toast_until:
             f = font("bold", 11)
             width = min(WIDTH - 16, int(c.text_width(app.toast_text, f)) + 28)
-            x, y = (WIDTH - width) // 2, HEIGHT - 34
+            x, y = (WIDTH - width) // 2, HEIGHT - FOOTER_H - 28
             c.rect((x, y, x + width, y + 22), fill=SURFACE, outline=app.toast_color, radius=11)
             c.text_center(WIDTH // 2, y + 4, c.fit(app.toast_text, width - 18, f), f, app.toast_color)
         return c.image

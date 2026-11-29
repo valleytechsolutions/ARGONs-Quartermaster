@@ -63,18 +63,11 @@ The four buttons sit in a row. From left to right:
 | **K3** | **OK**: open, choose or confirm. Hold it for **More**, the list of everything else the screen can do. |
 | **K4** (far right) | Move right on the menu, or down in a list. Hold it to keep moving. |
 
-**Touch.** Tap an icon on the menu to open it. Every other screen has a row of five thumb-sized pads along the bottom:
+The line along the bottom of each screen says what **K3** and **K2** do there, and **Hold K3 More** shows when the screen has more to offer, such as **Filter**, **Alerts**, **Upload now** or **Delete**.
 
-| Pad | What it does |
-| --- | --- |
-| **‹** (left) | Back. Hold it to go straight to the menu. |
-| **▲** and **▼** | Move up and down. Hold to keep moving. |
-| **OK** | Open, choose or confirm. The small word under it says what it does on this screen. |
-| **•••** More | The list of everything else the screen can do, such as **Filter**, **Alerts**, **Upload now** or **Delete**. |
+**Touch.** Tap an icon on the menu to open it. On other screens, tap a line to choose it and tap it again to open it, and tap an alert to hide it. In a question such as "Stop the wardrive?", tap an answer to pick it and tap it again to confirm. Hold a finger anywhere on the screen for **More**. There are no buttons drawn on the screen: the whole screen is for Quartermaster.
 
-You can also tap a line in a list to choose it, then tap it again to open it, and tap an alert to hide it. In a question such as "Stop the wardrive?", tap an answer to pick it and tap it again to confirm.
-
-**On the menu**, hold your finger on the screen, or hold **K3**, for **More**: **Start wardrive**, **Calibrate touch** and **Shut down**.
+**On the menu**, **More** has **Start wardrive**, **Calibrate touch** and **Shut down**.
 
 **Typing.** A text box, such as a WiGLE key, opens a keyboard that fills the screen. **ABC** switches to capitals, then **#+=** to symbols, **⌫** deletes and **OK** saves. The buttons work there too: K1 and K4 move, K3 types the key, K2 cancels.
 
@@ -100,7 +93,7 @@ Quartermaster drew these pictures itself with sample data, at twice the size of 
 Open **Settings** and go to **SCREEN**:
 
 - **Screen way up**: choose **Upside down** if the POD is held the other way up. The picture, the touch and the buttons all turn round, so K1 stays your left button.
-- **Screen colours**: choose **Swap red and blue** if red things show blue on your screen.
+- **Screen colours**: choose **Swap red and blue** only if the gold shows as blue on your screen.
 - **Calibrate touch**: tap the centre of four crosses so that taps land where you touch. It is saved for the next start. **Back** cancels and keeps the old one.
 
 ## Log in and copy your logs
@@ -119,11 +112,11 @@ In **Settings**, **Check for updates** asks GitHub whether a newer version is ou
 
 ```sh
 wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/latest/download/SHA256SUMS
-wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/download/v1.3.0/argons-quartermaster_1.3.0_all.deb
-sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./argons-quartermaster_1.3.0_all.deb && sudo reboot
+wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/download/v1.3.1/argons-quartermaster_1.3.1_all.deb
+sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./argons-quartermaster_1.3.1_all.deb && sudo reboot
 ```
 
-Put the new version number in place of `1.3.0`.
+Put the new version number in place of `1.3.1`.
 
 ## Not yet checked on a real POD
 
@@ -132,7 +125,7 @@ Everything was built from the Argon POD's own screen and touch set-up and tested
 | What | If it is wrong |
 | --- | --- |
 | The picture is the right way round | **Screen way up** |
-| Red shows as red | **Screen colours** |
+| Gold shows as gold | **Screen colours** |
 | Taps land where you touch | **Calibrate touch** |
 | K1 is the far-left button | **Screen way up** also swaps the button order |
 

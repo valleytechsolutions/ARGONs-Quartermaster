@@ -19,6 +19,8 @@ def main(argv=None):
     parser.add_argument("--version", action="store_true", help="print the version, then exit")
     args = parser.parse_args(argv)
     os.umask(0o077)
+    if args.display == "argon-pod":
+        os.environ["QUARTERMASTER_DISPLAY"] = "argon-pod"
 
     from . import __version__, config, hardware, lora
     if args.version:

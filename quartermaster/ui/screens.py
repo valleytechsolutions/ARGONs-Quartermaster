@@ -15,7 +15,7 @@ from .. import (__version__, accounts, adsb, config, flasher, hardware, lora, me
 from ..nodes import CHIP_NAMES, NEWER, NO_HUB, NOT_ON_HUB, NOT_PLUGGED, OLDER, PAIR_SECONDS, UNPLUGGED, chip_of
 from ..tracker import BLE, BT, WIFI
 from . import icons, splash
-from .gfx import (AMBER, BAND_COLOR, BG, CONTENT_BOTTOM, CONTENT_TOP, CYAN, FAINT, GOLD, GOLD_DIM, GOLD_INK, GREEN,
+from .gfx import (more_rows, AMBER, BAND_COLOR, BG, CONTENT_BOTTOM, CONTENT_TOP, CYAN, FAINT, GOLD, GOLD_DIM, GOLD_INK, GREEN,
                   LINE, MUTED, RED, SURFACE, SURFACE_2, TEXT, W, ago, clock, font, image, rssi_color)
 
 TOP = CONTENT_TOP + 3
@@ -147,11 +147,11 @@ def argon(app):
 
 
 def more_key(app):
-    return "More" if argon(app) else "K3"
+    return "Hold K3" if argon(app) else "K3"
 
 
 def press_more(app, lower=False):
-    words = "Tap More" if argon(app) else "Press K3"
+    words = "Hold K3" if argon(app) else "Press K3"
     return words[0].lower() + words[1:] if lower else words
 
 
@@ -661,7 +661,7 @@ class Summary(Screen):
 
 class Hardware(Screen):
     title = "HARDWARE"
-    VISIBLE = 5
+    VISIBLE = 5 + more_rows(27)
 
     def __init__(self):
         self.top = 0
@@ -1058,7 +1058,7 @@ def upload_mark(c, x, y, mark):
 
 class Logs(Screen, ListMixin):
     title = "LOGS"
-    VISIBLE = 7
+    VISIBLE = 7 + more_rows(17)
     refresh = 2.0
     COLUMNS = (222, 256, 290)
 
@@ -1114,7 +1114,7 @@ class Logs(Screen, ListMixin):
 class Details(Screen, ListMixin):
     """Scrollable list of labelled values."""
 
-    VISIBLE = 10
+    VISIBLE = 10 + more_rows(13)
 
     def __init__(self, title):
         self.title = title
@@ -1447,7 +1447,7 @@ class PhoneSetup(Screen):
 
 class Settings(Screen, ListMixin):
     title = "SETTINGS"
-    VISIBLE = 7
+    VISIBLE = 7 + more_rows(15)
     WHILE_SCANNING = {key for section, entries in config.SECTIONS
                       if section in ("SCANNING", "DEEP SCAN", "LOGGING", "GPS")
                       for key, _, _, _ in entries} - {"ignore"}
@@ -1616,7 +1616,7 @@ class Settings(Screen, ListMixin):
 
 class IgnoreList(Screen, ListMixin):
     title = "IGNORED NETWORKS"
-    VISIBLE = 7
+    VISIBLE = 7 + more_rows(16)
 
     def __init__(self):
         self.index = self.top = 0
@@ -1667,7 +1667,7 @@ class IgnoreList(Screen, ListMixin):
 
 class Nodes(Screen, ListMixin):
     title = "NODES"
-    VISIBLE = 6
+    VISIBLE = 6 + more_rows(17)
 
     def __init__(self):
         self.index = self.top = 0
@@ -1751,7 +1751,7 @@ class Nodes(Screen, ListMixin):
 
 class NodeDetail(Screen, ListMixin):
     title = "NODE"
-    VISIBLE = 5
+    VISIBLE = 5 + more_rows(15)
     HELP = {"name": "The name shown in lists and on the Hardware screen.",
             "ble": "Bluetooth halves the node's time for Wi-Fi.",
             "light": "Which light the board has. Identify needs it.",
@@ -2061,7 +2061,7 @@ def boot_help(c, y, color=MUTED):
 
 class FlashTargets(Screen, ListMixin):
     title = "FLASH A NODE"
-    VISIBLE = 5
+    VISIBLE = 5 + more_rows(17)
 
     def __init__(self):
         self.index = self.top = 0
@@ -2270,10 +2270,10 @@ class Tips(Details):
                         ("Text", "K3 opens the keyboard. Move to a character and press K1. K3 closes it."),
                         ("USB", "An external keyboard works too.")]
         if argon(app):
-            controls = [("Tap", "Tap an icon on the menu to open it. On other screens use the pads under it."),
+            controls = [("Tap", "Tap an icon or a line to open it. Hold a finger on the screen for More."),
                         ("K1 K4", "The far-left and far-right buttons move left and right, through icons and lists."),
-                        ("K2", "Goes back, like the Back pad. Hold it, or press it twice, for the menu."),
-                        ("K3", "Chooses, like the OK pad. Hold it for More."),
+                        ("K2", "Goes back. Hold it, or press it twice, for the menu."),
+                        ("K3", "Chooses. Hold it for More."),
                         ("More", "More lists what else a screen can do, such as Start recon or Dismiss alert."),
                         ("Text", "Type on the keyboard that comes up. Its OK key saves."),
                         ("USB", "An external keyboard works too.")]
@@ -2295,7 +2295,7 @@ class Tips(Details):
 
 
 class Picker(Modal, ListMixin):
-    VISIBLE = 6
+    VISIBLE = 6 + more_rows(17)
 
     def __init__(self, title, options, current=None, on_select=None):
         self.title = title
@@ -2356,9 +2356,13 @@ class Confirm(Modal):
     def hints(self, app):
         return [("Z/C", "Choose"), ("OK", "Confirm"), ("Esc", "Cancel")]
 
+    def box(self):
+        drop = more_rows(2)
+        return (36, 32 + drop, W - 36, 136 + drop) if len(self.labels) == 2 else (8, 32 + drop, W - 8, 136 + drop)
+
     def render(self, c, app):
         labels = self.labels
-        x0, y0, x1, y1 = (36, 32, W - 36, 136) if len(labels) == 2 else (8, 32, W - 8, 136)
+        x0, y0, x1, y1 = self.box()
         c.rect((x0, y0, x1, y1), fill=SURFACE, outline=LINE, radius=8)
         c.text((x0 + 12, y0 + 9), self.title, font("bold", 12), TEXT, width=x1 - x0 - 24)
         for i, line in enumerate(c.wrap(self.words, x1 - x0 - 24, font("ui", 9))[:4]):

@@ -5,13 +5,14 @@ Near-black ground with brass-gold accents from the Quartermaster spyglass.
 
 from functools import lru_cache
 import math
+import os
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 from ..names import one_line
 
-W, H = 320, 170
+W, H = 320, (240 if os.environ.get("QUARTERMASTER_DISPLAY") == "argon-pod" else 170)
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 
 BG = (4, 7, 10)
@@ -36,6 +37,10 @@ STATUS_H = 18
 FOOTER_H = 15
 CONTENT_TOP = STATUS_H + 1
 CONTENT_BOTTOM = H - FOOTER_H - 1
+
+
+def more_rows(step):
+    return (H - 170) // step
 
 
 @lru_cache(maxsize=None)

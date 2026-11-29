@@ -34,13 +34,13 @@ In this guide:
 | **K3** | OK: open, choose or confirm | **More**: what else the screen can do |
 | **K4** (far right) | Right on the menu, down in a list | Keeps moving |
 
-On every screen except the menu, five pads run along the bottom of the screen: **‹** Back, **▲**, **▼**, **OK** and **•••** More. The word under **‹** and **OK** says what they do on that screen. Hold **‹** to go straight to the menu, and hold **▲** or **▼** to keep moving.
+The line along the bottom of each screen says what **K3** and **K2** do there. **Hold K3 More** shows when the screen has more to offer. Nothing else is drawn on the screen for the buttons, so every screen uses the full 320×240.
 
-Above the pads, you can tap a line to choose it, and tap it again to open it. Tap an alert to hide it. In a question, tap an answer to pick it and tap it again to confirm.
+**Touch.** Tap an icon on the menu to open it. On other screens, tap a line to choose it and tap it again to open it. Tap an alert to hide it. In a question, tap an answer to pick it and tap it again to confirm. Hold a finger anywhere on the screen for **More**.
 
 The screen is resistive, so it reacts to pressure: a fingernail or a stylus works best. If taps land in the wrong place, use **Calibrate touch** (see [Settings](#settings)).
 
-**More.** Many screens can do more than move and choose, such as **Filter**, **Alerts**, **Upload now**, **Test keys** or **Delete**. Tap **•••**, or hold **K3**, to see the list for the screen you are on. Choose a line with **OK**. **‹** or **K2** closes the list. While an alert shows, the list also has **Dismiss alert**, and during a wardrive **Quiet 10 min**.
+**More.** Many screens can do more than move and choose, such as **Filter**, **Alerts**, **Upload now**, **Test keys** or **Delete**. Hold **K3**, or hold a finger on the screen, to see the list for the screen you are on. Move with **K1** and **K4**, choose with **K3**, or tap a line. **K2** closes the list. While an alert shows, the list also has **Dismiss alert**, and during a wardrive **Quiet 10 min**.
 
 **Typing.** A text box opens a keyboard that fills the screen. **ABC** switches to capitals, **#+=** to numbers and symbols, **⌫** deletes and **OK** saves. With the buttons, K1 and K4 move along the keys, K3 types and K2 cancels. Upload keys show as dots while you type.
 
@@ -135,7 +135,7 @@ Three settings under **SCREEN** are only on the POD:
 | Setting | What it does |
 | --- | --- |
 | **Screen way up** | **Upside down** turns the picture, the touch and the buttons round, for a POD held the other way up. K1 stays your left button. |
-| **Screen colours** | **Swap red and blue** if red things show as blue. |
+| **Screen colours** | **Swap red and blue** only if the gold shows as blue. |
 | **Calibrate touch** | Tap the centre of four crosses, one after another, so that taps land where you touch. It is kept for the next start. **K2** cancels and keeps the old one. |
 
 ![Calibrate touch](screens/calibrate.png)
@@ -163,7 +163,7 @@ You only need this to change the password or copy files by hand. The Pi must be 
 | --- | --- |
 | The screen stays white or black | Check that the POD display module is seated on all 40 pins. Give the first start a few minutes. |
 | The picture is upside down | **Settings > Screen way up**. |
-| Red shows as blue | **Settings > Screen colours**. |
+| Gold shows as blue | **Settings > Screen colours**. |
 | Taps land in the wrong place | **Calibrate touch**, from **Settings** or from **More** on the menu. Press firmly with a fingernail. |
 | Buttons do the wrong thing | If the right-hand button moves left, set **Screen way up**. Never run Argon's own `argonpodd` service beside this app. |
 | No GPS | Check **Hardware**. The GPS must send NMEA on USB. Outdoors, a first fix can take a few minutes. |

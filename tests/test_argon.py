@@ -8,11 +8,15 @@ from PIL import Image
 import pytest
 
 from quartermaster import config, updates_check
-from quartermaster.ui import argon, screens
+from quartermaster.ui import argon, gfx, screens
 from quartermaster.ui.argon import Buttons, Touch, Touchscreen
 from quartermaster.ui.keys import EV_KEY
 from tests.fakes import Display
 from tests.test_ui import make_app, press, screen_text
+
+
+pytestmark = pytest.mark.skipif(gfx.H != argon.HEIGHT, reason="runs with QUARTERMASTER_DISPLAY=argon-pod, see "
+                                                         "test_argon_layout.py")
 
 
 def raw_for(x, y, matrix=argon.DEFAULT_TOUCH):
@@ -105,45 +109,50 @@ def test_held_back_or_a_double_press_goes_to_the_menu_from_deep_inside(app):
     assert isinstance(app.screen, screens.Home) and len(app.stack) == 1
 
 
-def test_the_back_pad_goes_back_and_held_goes_to_the_menu(app):
-    app.open("Settings")
-    press(app, "ARGON_OK")
-    tap(app, 30, 200)
-    assert isinstance(app.screen, screens.Settings)
-    press(app, "ARGON_OK")
-    tap(app, 30, 200, held=True)
-    assert isinstance(app.screen, screens.Home)
 
 
-def test_the_pads_move_and_choose(app):
+
+
+
+
+def test_there_are_no_touch_pads_and_a_held_finger_opens_more_anywhere(app, drawn):
     app.open("Settings")
     start = app.screen.index
-    tap(app, 160, 200)
-    tap(app, 160, 200)
-    assert app.screen.index > start + 1
-    tap(app, 96, 200)
-    tap(app, 96, 200)
+    for x in (30, 96, 160, 224, 288):
+        tap(app, x, 200)
+    assert isinstance(app.screen, screens.Settings) and app.square.mode == ""
     assert app.screen.index == start
-    tap(app, 224, 200)
-    assert isinstance(app.screen, screens.Picker)
+    text = screen_text(app, drawn)
+    assert "K3\nChange\nK2\nBack" in text
+    app.open("Logs")
+    tap(app, 160, 120, held=True)
+    tap(app, 160, 120, held=True, repeat=True)
+    assert app.square.mode == "actions" and isinstance(app.screen, screens.Logs)
 
 
-def test_a_finger_held_on_a_pad_repeats_only_the_arrows(app):
+def test_every_screen_uses_the_full_height(app):
     app.open("Settings")
-    start = app.screen.index
-    tap(app, 160, 200, held=True)
-    tap(app, 160, 200, held=True, repeat=True)
-    tap(app, 160, 200, held=True, repeat=True)
-    assert app.screen.index > start + 1
-    tap(app, 30, 200, held=True, repeat=True)
-    assert isinstance(app.screen, screens.Settings)
+    assert type(app.screen).VISIBLE > 7
+    frame = app.compose()
+    assert frame.size == (320, 240)
+    rows = [y for y in range(gfx.STATUS_H, 240 - gfx.FOOTER_H) if any(
+        sum(frame.getpixel((x, y))) > 300 for x in range(10, 200, 4))]
+    assert max(rows) > 185
+
+
+def test_tapping_the_chosen_line_opens_it(app):
+    app.open("Settings")
+    app.compose()
+    top, bottom = app.square.content
+    tap(app, 100, (top + bottom) // 2)
+    assert isinstance(app.screen, screens.Picker)
 
 
 def test_more_lists_the_keys_of_a_screen_and_runs_one(app):
     press(app, "ARGON_OK")
     assert app.wardriving
     filtered = app.screen.filter
-    tap(app, 288, 200)
+    tap(app, 160, 100, held=True)
     assert app.square.mode == "actions"
     assert app.square.actions[0][0].startswith("Filter: ")
     press(app, "ARGON_OK")
@@ -159,7 +168,7 @@ def test_tapping_a_choice_of_a_question_picks_it_then_a_second_tap_confirms(app)
     assert isinstance(app.screen, screens.Confirm)
     assert app.screen.choice == 1
     labels = app.screen.labels
-    x0, x1, y1 = 8, 320 - 8, 136
+    x0, _, x1, y1 = app.screen.box()
     width = (x1 - x0 - 24 - 6 * (len(labels) - 1)) // len(labels)
     cancel = x0 + 12 + width // 2
     tap(app, cancel, y1 - 16)
@@ -256,10 +265,10 @@ def test_the_screen_settings_are_saved(tmp_path):
 def test_screens_name_the_pods_controls(app, drawn):
     app.open("Keys")
     press(app, "ARGON_NEXT")
-    assert "Tap More and choose Test" in screen_text(app, drawn)
+    assert "Hold K3 and choose Test" in screen_text(app, drawn)
     app.open("About")
     text = screen_text(app, drawn)
-    assert "ARGON's Quartermaster" in text and "K3" not in text
+    assert "ARGON's Quartermaster" in text and "K2\nBack\nHold K3\nMore" in text
 
 
 def test_buttons_tap_hold_repeat_and_press_twice():
@@ -332,7 +341,7 @@ def test_the_screen_starts_like_argons_overlay_and_sends_only_changed_rows(panel
     commands = [data[0] for kind, data in sent if kind == "cmd"]
     assert commands[:2] == [0xEF, 0xCF] and commands[-2:] == [0x11, 0x29]
     madctl = sent[[i for i, (k, d) in enumerate(sent) if d == b"\x36"][0] + 1]
-    assert madctl == ("data", bytes([argon.MADCTL_MV]))
+    assert madctl == ("data", bytes([argon.MADCTL_MV | argon.MADCTL_BGR]))
     gpio.setup.assert_any_call(argon.DC, "out", initial=0)
     del sent[:]
     frame = Image.new("RGB", (320, 240), (245, 179, 1))
@@ -358,8 +367,7 @@ def test_flipping_the_screen_and_swapping_colours_change_only_the_scan_order(pan
     display = argon.ArgonDisplay()
     del sent[:]
     display.configure(True, True)
-    assert sent == [("cmd", b"\x36"), ("data", bytes([argon.MADCTL_MV | argon.MADCTL_MY | argon.MADCTL_MX |
-                                                       argon.MADCTL_BGR]))]
+    assert sent == [("cmd", b"\x36"), ("data", bytes([argon.MADCTL_MV | argon.MADCTL_MY | argon.MADCTL_MX]))]
     del sent[:]
     display.configure(True, True)
     assert sent == []
@@ -382,8 +390,8 @@ def test_updates_come_from_the_argon_releases_only():
     assert updates_check.check_argon("1.4.0", opener)[0] == updates_check.LATEST
 
 
-ARGON_LACKS = re.compile(r"[Pp]ress K\d|K\d (?:back|actions|list)|joystick|Waveshare|\bHAT\b|Pan details|DIY|"
-                         r"cardputer|app ?store|\b[Pp]ress [A-Z0-9]\b|\bSPACE\b", re.I)
+ARGON_LACKS = re.compile(r"[Pp]ress K\d|K\d (?:back|actions|list)\b|[Jj]oystick|Waveshare|\bHAT\b|Pan details|DIY|"
+                         r"[Cc]ardputer|CARDPUTER|[Aa]pp ?[Ss]tore|\b[Pp]ress [A-Z0-9]\b|\bSPACE\b|\b[Pp]ads?\b")
 
 
 def test_no_screen_of_the_pictures_names_another_device_or_a_key_the_pod_does_not_have(tmp_path, drawn):

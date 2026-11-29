@@ -3,7 +3,7 @@
 import math
 
 from .. import skyview
-from .gfx import (AMBER, CONTENT_BOTTOM, CYAN, FAINT, GOLD, GREEN, LINE, MUTED, RED, SURFACE, TEXT, W, ago,
+from .gfx import (more_rows, AMBER, CONTENT_BOTTOM, CYAN, FAINT, GOLD, GREEN, LINE, MUTED, RED, SURFACE, TEXT, W, ago,
                   compass, font)
 from .screens import TOP, WHITE, Details, ListMixin, Screen, empty_state, plural, size_text, when
 
@@ -159,7 +159,7 @@ def state_words(status):
 
 class AircraftList(Screen, ListMixin):
     title = "AIRCRAFT"
-    VISIBLE = 7
+    VISIBLE = 7 + more_rows(17)
     refresh = 1.0
     ORDERS = {"near": "nearest first", "latest": "latest first"}
 
@@ -257,7 +257,7 @@ class AircraftList(Screen, ListMixin):
 
 
 class AircraftDetail(Details):
-    VISIBLE = 10
+    VISIBLE = 10 + more_rows(13)
     refresh = 1.0
 
     def __init__(self, viewer, code):
@@ -284,7 +284,7 @@ class AircraftDetail(Details):
 
 class AircraftRoute(Screen):
     refresh = 1.0
-    VISIBLE = 8
+    VISIBLE = 8 + more_rows(12)
 
     def __init__(self, viewer, code):
         self.viewer, self.code = viewer, code
@@ -336,7 +336,7 @@ class AircraftRoute(Screen):
 
 class Captures(Screen, ListMixin):
     title = "CAPTURES"
-    VISIBLE = 6
+    VISIBLE = 6 + more_rows(17)
     refresh = 2.0
 
     def __init__(self, viewer):

@@ -4,7 +4,7 @@ import time
 
 from .. import config, drive_watch, recon, tones
 from . import icons
-from .gfx import (AMBER, BG, CONTENT_BOTTOM, CYAN, FAINT, GOLD, GOLD_INK, GREEN, LINE, MUTED, RED, SURFACE, SURFACE_2,
+from .gfx import (more_rows, AMBER, BG, CONTENT_BOTTOM, CYAN, FAINT, GOLD, GOLD_INK, GREEN, LINE, MUTED, RED, SURFACE, SURFACE_2,
                   TEXT, VIOLET, W, ago, bearing, clock, compass, distance_m, font, human_distance, rssi_color)
 from .screens import (TOP, Details, argon, ListMixin, Screen, TextInput, empty_state, fmt_rssi, gps_text, more_key, plural,
                       press_more, supported_alerts)
@@ -347,7 +347,7 @@ class Finder(Screen):
 
 class Categories(Screen, ListMixin):
     title = "WATCH LIST"
-    VISIBLE = 8
+    VISIBLE = 8 + more_rows(16)
 
     def __init__(self):
         self.index = self.top = 0
@@ -454,7 +454,7 @@ class AlertTypes(Screen, ListMixin):
     """Which kinds of device alert during a wardrive, and the tone of each."""
 
     title = "ALERT ME ABOUT"
-    VISIBLE = 8
+    VISIBLE = 8 + more_rows(16)
 
     def __init__(self):
         self.index = self.top = 0
@@ -516,7 +516,7 @@ class AlertTypes(Screen, ListMixin):
 
 class MyAlerts(Screen, ListMixin):
     title = "MY ALERTS"
-    VISIBLE = 7
+    VISIBLE = 7 + more_rows(16)
 
     def __init__(self):
         self.index = self.top = 0
@@ -569,7 +569,7 @@ class MyAlerts(Screen, ListMixin):
 
 class SkipList(Screen, ListMixin):
     title = "NO ALERTS FOR"
-    VISIBLE = 7
+    VISIBLE = 7 + more_rows(16)
 
     def __init__(self):
         self.index = self.top = 0
@@ -643,7 +643,7 @@ def drive_alert_banner(c, app, screen=None):
             detail += "  ·  " + shown["owner"]
     rssi = view.get("rssi")
     banner_text(c, y, title, detail, "%s dBm" % fmt_rssi(rssi) if rssi is not None else "", edge,
-                "Tap hide · More: quiet" if argon(app) else "Del hide · Q quiet")
+                "Tap hide · hold K3: quiet" if argon(app) else "Del hide · Q quiet")
     return True
 
 
@@ -668,7 +668,7 @@ class DriveAlerts(Screen, ListMixin):
     """The alerts of the wardrive running now, newest first. Read only."""
 
     title = "DRIVE ALERTS"
-    VISIBLE = 7
+    VISIBLE = 7 + more_rows(16)
 
     def __init__(self):
         self.index = self.top = 0

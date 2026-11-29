@@ -47,7 +47,7 @@ def build(out):
     try:
         launcher = stage / "usr/bin/quartermaster"
         launcher.parent.mkdir(parents=True)
-        launcher.write_text('#!/bin/sh\nset -e\ncd /usr/lib/quartermaster/app\n'
+        launcher.write_text('#!/bin/sh\nset -e\ncd /usr/lib/quartermaster/app\nexport QUARTERMASTER_DISPLAY=argon-pod\n'
                             'exec /usr/bin/python3 -m quartermaster --display argon-pod "$@"\n')
         launcher.chmod(0o755)
         app_dir = stage / "usr/lib/quartermaster/app"
