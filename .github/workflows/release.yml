@@ -1,0 +1,191 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      practice:
+        description: Practice run. Build and test the image from this branch and publish nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release${{ inputs.practice && '-practice' || '' }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PRACTICE: ${{ inputs.practice }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y device-tree-compiler
+          python -m pip install pillow numpy pyserial pyyaml pytest pyflakes
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' quartermaster/__init__.py)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected version '$version'"; exit 1; }
+          grep -qx "## $version" CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## $version'"; exit 1; }
+          if [ "$PRACTICE" != true ] && gh release view "v$version" >/dev/null 2>&1; then
+            echo "::error::v$version is already released. Raise the version in quartermaster/__init__.py first."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Lint
+        run: python -m pyflakes quartermaster tests tools
+      - name: Tests
+        run: python -m pytest -q tests
+      - name: Build the package
+        run: python tools/build_deb.py --out build/deb
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package
+          path: build/deb/argons-quartermaster_*_all.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Install the image tools
+        run: |
+          sudo apt-get update || {
+            echo "::warning::A package source of the runner failed. Trying again with the Ubuntu sources only."
+            for list in /etc/apt/sources.list.d/*; do
+              grep -qE 'ubuntu\.com/ubuntu|mirror\+file:' "$list" || sudo rm -f "$list"
+            done
+            sudo apt-get update
+          }
+          sudo apt-get install -y qemu-user-static binfmt-support xz-utils e2fsprogs fdisk device-tree-compiler
+          test -e /proc/sys/fs/binfmt_misc/qemu-arm
+      - name: Fetch the package
+        run: gh run download "$GITHUB_RUN_ID" --name package --dir build/deb
+      - name: Build the image
+        run: |
+          sudo tools/build_image.sh --deb "build/deb/argons-quartermaster_${VERSION}_all.deb" --out build/images
+          sudo chown -R "$(id -u):$(id -g)" build/images
+      - name: Check the image
+        run: |
+          image=$(python3 tools/imager_os_list.py --image-name "$VERSION").img.xz
+          cd build/images
+          size=$(stat -c %s "$image")
+          [ "$size" -lt 2147483648 ] || { echo "::error::$image is $size bytes, over the 2 GiB asset limit"; exit 1; }
+          xz --test "$image"
+          sha256sum --check --strict SHA256SUMS
+          grep -F "  $image" SHA256SUMS > "$image.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image
+          path: |
+            build/images/*.img.xz
+            build/images/*.img.xz.sha256
+            build/images/*.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  boot:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - setup: default login
+            options: ''
+          - setup: set up as Raspberry Pi Imager does
+            options: --imager
+    name: First start, ${{ matrix.setup }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OPTIONS: ${{ matrix.options }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Install the emulator
+        run: |
+          sudo apt-get update || {
+            echo "::warning::A package source of the runner failed. Trying again with the Ubuntu sources only."
+            for list in /etc/apt/sources.list.d/*; do
+              grep -qE 'ubuntu\.com/ubuntu|mirror\+file:' "$list" || sudo rm -f "$list"
+            done
+            sudo apt-get update
+          }
+          sudo apt-get install -y qemu-system-arm qemu-utils mtools sshpass xz-utils
+      - name: Fetch the image
+        run: gh run download "$GITHUB_RUN_ID" --name image --dir build/boot
+      - name: Start the image in an emulated Pi and log in over SSH
+        run: |
+          # shellcheck disable=SC2086
+          tools/boot_image.sh --image build/boot/*.img.xz $OPTIONS || {
+            echo "::warning::The first try failed. Trying once more with a fresh copy of the image."
+            tools/boot_image.sh --image build/boot/*.img.xz $OPTIONS
+          }
+
+  publish:
+    needs: [package, image, boot]
+    if: ${{ !inputs.practice }}
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Collect the package and the image
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name package --dir build/release
+          gh run download "$GITHUB_RUN_ID" --name image --dir build/release
+          cd build/release
+          image=$(python3 ../../tools/imager_os_list.py --image-name "$VERSION").img.xz
+          test -f "$image" && test -f "argons-quartermaster_${VERSION}_all.deb"
+          sha256sum --check --strict "$image.sha256"
+          sha256sum "argons-quartermaster_${VERSION}_all.deb" "$image" > SHA256SUMS
+      - name: Write the Raspberry Pi Imager files
+        run: |
+          python3 tools/imager_os_list.py --repo "$GITHUB_REPOSITORY" --tag "v$VERSION" build/release/*.json \
+            > build/release/quartermaster-imager.json
+          python3 tools/imager_os_list.py --repo "$GITHUB_REPOSITORY" --tag "v$VERSION" --manifest \
+            > build/release/argons-quartermaster.rpi-imager-manifest
+      - name: Write the release notes
+        run: |
+          awk -v want="## $VERSION" '$0 == want {on = 1; next} /^## / {on = 0} on' CHANGELOG.md > build/notes.md
+          image=$(python3 tools/imager_os_list.py --image-name "$VERSION").img.xz
+          {
+            echo
+            echo "## Download"
+            echo
+            echo "- \`$image\`: the SD card image. Flash it with Raspberry Pi Imager (see the README)."
+            echo "- \`argons-quartermaster.rpi-imager-manifest\`: open this in Raspberry Pi Imager 2 to pick the image from a list."
+            echo "- \`argons-quartermaster_${VERSION}_all.deb\`: the package, for a Pi that already runs Raspberry Pi OS."
+            echo "- \`SHA256SUMS\`: checksums."
+          } >> build/notes.md
+          test -s build/notes.md
+      - name: Publish the release
+        run: |
+          cd build/release
+          image=$(python3 ../../tools/imager_os_list.py --image-name "$VERSION").img.xz
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "ARGON's Quartermaster $VERSION" \
+            --notes-file ../notes.md --latest \
+            "$image" "$image.sha256" "argons-quartermaster_${VERSION}_all.deb" SHA256SUMS \
+            quartermaster-imager.json argons-quartermaster.rpi-imager-manifest

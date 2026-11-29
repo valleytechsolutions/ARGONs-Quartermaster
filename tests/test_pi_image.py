@@ -1,0 +1,955 @@
+import ast
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from tools import imager_os_list
+
+ROOT = Path(__file__).resolve().parents[1]
+IMAGE = ROOT / "packaging" / "image"
+SCRIPT = ROOT / "tools" / "build_image.sh"
+BOOT = ROOT / "tools" / "boot_image.sh"
+WORKFLOWS = ROOT / ".github" / "workflows"
+SHA = "ab" * 32
+
+
+def load_image_module(name):
+    spec = importlib.util.spec_from_file_location(name, IMAGE / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+first_login = load_image_module("first_login")
+SERVICE_USER = re.search(r"^service_user=(\S+)$", SCRIPT.read_text(), re.M).group(1)
+
+
+def settings(text):
+    found = {}
+    for line in text.splitlines():
+        if "=" in line and not line.startswith("#"):
+            key, _, value = line.partition("=")
+            found.setdefault(key.strip(), []).append(value.strip())
+    return found
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_the_polkit_rule_only_lets_the_service_user_request_wifi_scans():
+    rule = (IMAGE / "50-quartermaster-wifi-scan.rules").read_text()
+    assert re.findall(r'action\.id == "([^"]+)"', rule) == ["org.freedesktop.NetworkManager.wifi.scan"]
+    assert re.findall(r'subject\.user == "([^"]+)"', rule) == [SERVICE_USER]
+    assert rule.count("polkit.Result.YES") == 1 and "indexOf" not in rule and "isInGroup" not in rule
+
+
+def test_the_image_script_is_strict_cleans_up_and_keeps_imager_customisation_working():
+    script = SCRIPT.read_text()
+    assert script.startswith("#!/usr/bin/env bash\n") and "\nset -euo pipefail\n" in script
+    assert SCRIPT.stat().st_mode & 0o111
+    assert "trap cleanup EXIT" in script and "losetup -d" in script and "umount" in script
+    assert "sha256sum --check --strict" in script and "https://downloads.raspberrypi.com/" in script
+    assert "raspios-trixie-armhf-lite" in script
+    assert "dtparam=spi=on" in script and "--no-install-recommends install /tmp/argons-quartermaster.deb" in script
+    assert "useradd --system" not in script and "--shell /usr/sbin/nologin" in script
+    assert 'useradd --uid "$service_id"' in script and "radiod.peer_allowed" in script
+    for unit in ("quartermaster-radio.socket", '"quartermaster@$service_user.service"'):
+        assert unit in re.search(r"^units=\(([^)]*)\)", script, re.M).group(1)
+    groups = re.search(r"^groups_wanted=\(([^)]*)\)", script, re.M).group(1).split()
+    postinst = (ROOT / "packaging" / "postinst").read_text()
+    postinst_groups = re.search(r"for grp in ([^;]*); do", postinst).group(1).split()
+    assert set(postinst_groups) <= set(groups) and "quartermaster-usbreset" not in groups
+    for forbidden in ("chpasswd", "passwd -d", "boot/firmware/ssh", "PermitRootLogin", "sudoers", "ssh-keygen -A",
+                      "cloud-init clean", "systemctl mask", "cloud-init.disabled"):
+        assert forbidden not in script, forbidden
+    assert not re.search(r"(>|sed -i[^\n]*)\s*\"?\$mnt/boot/firmware/(cmdline\.txt|user-data|network-config)", script)
+    assert 'check "cmdline.txt and cloud-init seed" "$(seeds)" "$seed_before"' in script
+    fetch = re.search(r"fetch=\((curl [^)]*)\)", script).group(1).split()
+    assert {"-fsSL", "--connect-timeout", "--speed-limit", "--speed-time", "--retry"} <= set(fetch)
+    assert script.count('"${fetch[@]}"') == 3 and script.count("curl -") == 1
+
+
+@pytest.mark.parametrize("name", ["first_user", "probe"])
+def test_a_lookup_that_fails_in_the_base_image_reaches_the_message_written_for_it(name):
+    line, = [line for line in SCRIPT.read_text().splitlines() if line.startswith(name + "=$(")]
+    run = subprocess.run(["bash", "-c", "set -euo pipefail\nin_chroot() { return 2; }\nlogin_id=1000\n%s\n"
+                          'echo "reached [$%s]"' % (line, name)], capture_output=True, text=True)
+    assert (run.returncode, run.stdout) == (0, "reached []\n"), run
+
+
+def shell_list(script, name):
+    return re.search(r"^%s=\(([^)]*)\)" % name, script, re.M).group(1).split()
+
+
+def test_the_image_logs_in_as_pi_with_the_default_password_and_keeps_the_other_accounts_locked():
+    script = SCRIPT.read_text()
+    assert re.search(r"^login_user=pi login_password=pi login_id=1000 host_name=quartermaster$", script, re.M)
+    groups = shell_list(script, "login_groups")
+    assert {"sudo", "adm", "gpio", "spi", "netdev", '"$service_user"'} <= set(groups)
+    assert first_login.DEFAULT_USER == "pi"
+    assert 'login_hash=$(openssl passwd -6 "$login_password")' in script
+    assert 'in_chroot usermod --password "$login_hash" "$login_user"' in script
+    assert 'in_chroot usermod --shell /bin/bash "$login_user"' in script
+    assert 'die "the first user of the base image is $first_user, not $login_user"' in script
+    assert """awk -F: '$2 !~ /^[!*]/ {print $1}' "$mnt/etc/shadow" | xargs)" "$login_user\"""" in script
+    assert 'openssl passwd -6 -salt "$salt" "$login_password")" = "$stored"' in script
+    for label in ('"root password locked"', '"$service_user password locked"', '"$service_user shell"',
+                  '"$login_user in $group"', '"$login_user uid and shell"', '"default login record mode"',
+                  '"first start keeps the default login"'):
+        assert "check " + label in script, label
+    assert "print(first_login.plan(*first_login.gather()))')\" \"[]\"" in script
+    assert "umask 077 && printf" in script and first_login.HASH_FILE in script.replace('$mnt', "")
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="needs openssl")
+def test_the_password_check_accepts_the_right_password_only():
+    stored = subprocess.run(["openssl", "passwd", "-6", "pi"], capture_output=True, text=True, check=True).stdout.strip()
+    salt = subprocess.run(["cut", "-d$", "-f3"], input=stored, capture_output=True, text=True, check=True).stdout.strip()
+
+    def again(word):
+        return subprocess.run(["openssl", "passwd", "-6", "-salt", salt, word], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    assert "salt=$(cut -d'$' -f3 <<< \"$stored\")" in SCRIPT.read_text()
+    assert stored.startswith("$6$") and again("pi") == stored and again("raspberry") != stored
+
+
+def test_the_image_has_ssh_on_and_never_ships_host_keys():
+    script = SCRIPT.read_text()
+    assert "in_chroot systemctl enable ssh.service avahi-daemon.service getty@tty1.service" in script
+    assert 'rm -f "$mnt"/etc/ssh/ssh_host_*' in script
+    clean, checks = script.index('rm -f "$mnt"/etc/ssh/ssh_host_*'), script.index('log "Checking the image"')
+    assert script.index("full-upgrade") < clean < checks
+    for label in ('"ssh.service" "$(enabled ssh.service)" enabled', '"ssh host keys in the image"',
+                  '"host keys are made on first start" "$(enabled regenerate_ssh_host_keys.service)" enabled',
+                  '"first start marker" "$(cat "$mnt/etc/machine-id")" uninitialized', '"ssh password login"',
+                  '"machine-id as in the base image"', '"ssh.socket off"'):
+        assert "check " + label in script, label
+    assert 'rm -f "$mnt"/tmp/probe_key*' in script and "etc/machine-id" in script
+    keys = settings((IMAGE / "quartermaster-ssh-keys.service").read_text())
+    assert keys["ConditionPathExistsGlob"] == ["!/etc/ssh/ssh_host_*_key"] and keys["Before"] == ["ssh.service"]
+    assert keys["ExecStart"] == ["/usr/bin/ssh-keygen -A"] and keys["After"] == ["regenerate_ssh_host_keys.service"]
+    assert "quartermaster-ssh-keys.service" in shell_list(script, "units")
+
+
+def test_the_first_start_never_waits_for_a_user_prompt_but_still_takes_userconf_txt():
+    script = SCRIPT.read_text()
+    condition = settings((IMAGE / "userconfig-needs-userconf.conf").read_text())
+    assert condition == {"ConditionPathExists": ["|/boot/firmware/userconf.txt", "|/boot/firmware/userconf",
+                                                 "|" + first_login.BANNER]}
+    assert 'grep -c \'^ConditionPathExists=|/boot/firmware/userconf\' ' in script
+    assert '"$mnt/etc/systemd/system/userconfig.service.d/quartermaster.conf"' in script
+    assert 'rm -f "$mnt/etc/ssh/sshd_config.d/rename_user.conf"' in script
+    assert 'check "getty@tty1.service" "$(enabled getty@tty1.service)" enabled' in script
+    assert "systemctl disable userconfig" not in script and "cancel-rename" not in script
+    assert '"$mnt/etc/cloud/cloud.cfg.d/99_zz_quartermaster.cfg"' in script
+    assert 'check "our cloud-init settings are read last" "$last_cfg" 99_zz_quartermaster.cfg' in script
+    assert sorted(["99_raspberry-pi.cfg", "99_zz_quartermaster.cfg", "05_logging.cfg"])[-1] == "99_zz_quartermaster.cfg"
+    for label in ('"cloud-init keeps SSH password logins"', '"the cloud-init seed sets no hostname"',
+                  '"start order was examined"', '"start order has no cycle"'):
+        assert "check " + label in script, label
+    assert "systemd-analyze verify --man=no cloud-init.target default.target" in script
+    cloud = (IMAGE / "99_zz_quartermaster.cfg").read_text()
+    yaml = pytest.importorskip("yaml")
+    assert yaml.safe_load(cloud) == {"users": []}
+
+
+def test_the_first_login_unit_runs_once_after_cloud_init_made_its_users_and_before_ssh():
+    unit = settings((IMAGE / "quartermaster-first-login.service").read_text())
+    assert unit["ConditionPathExists"] == ["!" + first_login.STAMP]
+    assert unit["After"] == ["cloud-init-network.service cloud-init.service"]
+    assert unit["Before"] == ["ssh.service systemd-user-sessions.service userconfig.service"]
+    assert unit["Type"] == ["oneshot"] and unit["WantedBy"] == ["multi-user.target"]
+    installed = unit["ExecStart"][0].split()[-1]
+    assert unit["ExecStart"] == ["/usr/bin/python3 -I " + installed]
+    script = SCRIPT.read_text()
+    assert '"$mnt%s"' % installed in script and "quartermaster-first-login.service" in shell_list(script, "units")
+    service_id = int(re.search(r"^service_id=(\d+)$", script, re.M).group(1))
+    assert (first_login.FIRST_UID, first_login.SERVICE_UID) == (1000, service_id)
+    assert first_login.DATA == re.search(r"^data=(\S+)$", script, re.M).group(1)
+    assert first_login.BANNER == "/etc/ssh/sshd_config.d/rename_user.conf"
+
+
+@pytest.mark.parametrize("text, wanted", [
+    ("", None),
+    ("#cloud-config\n# only comments\n", None),
+    ("hostname: \"qm\"\nmanage_etc_hosts: true\n", None),
+    ("users:\n- default\n", None),
+    ("user:\n  name: \"kal\"\n  shell: /bin/bash\n  lock_passwd: false\n  passwd: \"$6$abc$def\"\n", ("kal", "$6$abc$def")),
+    ("user:\n  name: pi\n  lock_passwd: true\n  ssh_authorized_keys:\n    - \"ssh-ed25519 AAAA\"\n", ("pi", None)),
+    ("user: kal\n", ("kal", None)),
+    ("users:\n- default\n- name: robot\n  hashed_passwd: $6$r$s\n", ("robot", "$6$r$s")),
+    ("users:\n- name: [1]\n", None),
+    ("users:\n  kal:\n    lock_passwd: false\n    ssh_authorized_keys: [\"ssh-ed25519 AAAA\"]\n", ("kal", None)),
+    ("users:\n  default: true\n  robot: {passwd: $6$r$s}\n", ("robot", "$6$r$s")),
+    ("users:\n  off: false\n  bare: {}\n", ("bare", None)),
+    ("users: pi\n", ("pi", None)),
+    ("users:\n  pi:\n    shell: /bin/bash\n", ("pi", None)),
+    ("users: \"default, kal\"\n", ("kal", None)),
+    ("users:\n- default,kal\n", ("kal", None)),
+    ("users:\n- name: default\n  lock_passwd: false\n", None),
+    ("users:\n  1: true\n", None),
+    ("user: [unclosed\n", None),
+    ("- just\n- a list\n", None),
+])
+def test_the_first_login_reads_the_user_imager_asked_for(text, wanted):
+    pytest.importorskip("yaml")
+    assert first_login.requested(text) == wanted
+
+
+PI = {"pi": (1000, "/home/pi", "/bin/bash"), "root": (0, "/root", "/bin/bash"),
+      SERVICE_USER: (59999, "/var/lib/quartermaster", "/usr/sbin/nologin"),
+      "nobody": (65534, "/nonexistent", "/usr/sbin/nologin")}
+DEFAULT, OWN = "$6$salt$default", "$6$other$own"
+LOCKED = {"root": "*", SERVICE_USER: "!"}
+
+
+def login_plan(users, hashes, wanted, members=("pi",), links=("/home/pi/quartermaster",), banner=False):
+    return first_login.plan(users, dict(LOCKED, **hashes), set(members), DEFAULT, wanted, set(links), banner)
+
+
+def test_the_default_login_stays_when_imager_set_no_user():
+    assert login_plan(PI, {"pi": DEFAULT}, None) == []
+    assert login_plan(PI, {"pi": "!" + DEFAULT}, None) == [["usermod", "-U", "pi"]]
+    assert login_plan(PI, {"pi": OWN}, None) == []
+    assert login_plan(PI, {"pi": "!" + OWN}, None) == []
+
+
+def test_a_user_from_imager_switches_the_default_login_off():
+    users = dict(PI, kal=(1001, "/home/kal", "/bin/bash"))
+    steps = login_plan(users, {"pi": DEFAULT, "kal": OWN}, ("kal", OWN))
+    assert steps == [["usermod", "-L", "pi"], ["usermod", "-aG", SERVICE_USER, "kal"],
+                     ["ln", "-s", first_login.DATA, "/home/kal/quartermaster"],
+                     ["chown", "-h", "kal:", "/home/kal/quartermaster"]]
+    assert login_plan(users, {"pi": DEFAULT, "kal": "!"}, ("kal", None))[0] == ["usermod", "-L", "pi"]
+    assert login_plan(users, {"pi": "!" + DEFAULT, "kal": OWN}, ("kal", OWN), members=("pi", "kal"),
+                      links=("/home/pi/quartermaster", "/home/kal/quartermaster")) == []
+    assert ["usermod", "-L", "pi"] in login_plan(users, {"pi": DEFAULT, "kal": OWN}, None)
+    assert ["usermod", "-L", "pi"] not in login_plan(users, {"pi": OWN, "kal": OWN}, ("kal", OWN))
+
+
+def test_a_renamed_first_user_keeps_its_group_and_link_and_gets_the_chosen_password():
+    users = {name: entry for name, entry in PI.items() if name != "pi"}
+    users["kal"] = (1000, "/home/kal", "/bin/bash")
+    assert login_plan(users, {"kal": OWN}, ("kal", OWN), members=("kal",), links=("/home/kal/quartermaster",)) == []
+    assert login_plan(users, {"kal": DEFAULT}, ("kal", OWN), members=("kal",),
+                      links=("/home/kal/quartermaster",)) == [["usermod", "-p", OWN, "kal"]]
+
+
+def test_a_new_password_for_pi_from_imager_replaces_the_default():
+    assert login_plan(PI, {"pi": DEFAULT}, ("pi", OWN)) == [["usermod", "-p", OWN, "pi"]]
+    assert login_plan(PI, {"pi": "!" + DEFAULT}, ("pi", OWN)) == [["usermod", "-p", OWN, "pi"]]
+    assert login_plan(PI, {"pi": OWN}, ("pi", OWN)) == []
+    assert login_plan(PI, {"pi": "!" + DEFAULT}, ("pi", None)) == []
+    assert login_plan(PI, {"pi": DEFAULT}, ("kal", OWN)) == []
+
+
+def test_a_login_asked_for_without_a_password_never_keeps_the_default_one():
+    assert login_plan(PI, {"pi": DEFAULT}, ("pi", None)) == [["usermod", "-L", "pi"]]
+    users = {name: entry for name, entry in PI.items() if name != "pi"}
+    users["kal"] = (1000, "/home/kal", "/bin/bash")
+    renamed = dict(members=("kal",), links=("/home/kal/quartermaster",))
+    assert login_plan(users, {"kal": DEFAULT}, ("kal", None), **renamed) == [["usermod", "-L", "kal"]]
+    assert login_plan(users, {"kal": "!" + DEFAULT}, ("kal", None), **renamed) == []
+    assert login_plan(users, {"kal": "!" + DEFAULT}, None, **renamed) == []
+    assert login_plan(users, {"kal": DEFAULT}, ("kal", DEFAULT), **renamed) == [["usermod", "-L", "kal"]]
+    assert login_plan(users, {"kal": DEFAULT}, None, **renamed) == [["usermod", "-L", "kal"]]
+    assert login_plan(users, {"kal": DEFAULT}, ("pi", OWN), **renamed) == [["usermod", "-L", "kal"]]
+    assert login_plan(PI, {"pi": "!" + DEFAULT}, ("pi", None)) == []
+
+
+def test_pi_set_up_in_imager_gets_its_group_and_link_back():
+    assert login_plan(PI, {"pi": OWN}, ("pi", OWN), members=()) == [["usermod", "-aG", SERVICE_USER, "pi"]]
+    assert login_plan(PI, {"pi": DEFAULT}, ("pi", OWN), members=(), links=()) == [
+        ["usermod", "-p", OWN, "pi"], ["usermod", "-aG", SERVICE_USER, "pi"],
+        ["ln", "-s", first_login.DATA, "/home/pi/quartermaster"], ["chown", "-h", "pi:", "/home/pi/quartermaster"]]
+
+
+def test_a_login_without_a_home_folder_gets_no_link(tmp_path, monkeypatch):
+    home = tmp_path / "home" / "pi"
+    home.mkdir(parents=True)
+    files = {"/etc/passwd": "pi:x:1000:1000::%s:/bin/bash\nkal:x:1001:1001::%s:/bin/bash\n" % (home, tmp_path / "gone"),
+             "/etc/shadow": "pi:%s:1::::::\nkal:!:1::::::\n" % OWN,
+             "/etc/group": "%s:x:59999:pi,kal\n" % SERVICE_USER}
+    monkeypatch.setattr(first_login, "read", lambda path: files.get(path, ""))
+    monkeypatch.setattr(first_login, "BANNER", str(tmp_path / "banner"))
+    assert first_login.plan(*first_login.gather()) == [
+        ["ln", "-s", first_login.DATA, "%s/quartermaster" % home], ["chown", "-h", "pi:", "%s/quartermaster" % home]]
+
+
+def test_the_first_login_ignores_system_accounts_and_tidies_the_rename_banner():
+    users = dict(PI, wizard=(999, "/home/w", "/bin/bash"), ghost=(1001, "/home/ghost", "/usr/sbin/nologin"))
+    assert login_plan(users, {"pi": DEFAULT}, None) == []
+    assert login_plan(PI, {"pi": DEFAULT}, None, banner=True) == [
+        ["rm", "-f", first_login.BANNER], ["systemctl", "enable", "getty@tty1.service"],
+        ["systemctl", "--no-block", "start", "getty@tty1.service"]]
+    assert first_login.plan(PI, dict(LOCKED, pi=""), {"pi"}, "", None, {"/home/pi/quartermaster"}) == []
+
+
+def test_the_first_login_marks_itself_done_only_when_every_step_worked(tmp_path, monkeypatch):
+    stamp = tmp_path / "state" / "done"
+    monkeypatch.setattr(first_login, "STAMP", str(stamp))
+    monkeypatch.setattr(first_login, "gather", lambda: (PI, dict(LOCKED, pi="!" + DEFAULT), {"pi"}, DEFAULT, None,
+                                                         {"/home/pi/quartermaster"}, False))
+    ran = []
+    monkeypatch.setattr(first_login.subprocess, "run",
+                        lambda step, check: ran.append(step) or type("r", (), {"returncode": 1})())
+    assert first_login.main() == 1 and ran == [["usermod", "-U", "pi"]] and not stamp.exists()
+    monkeypatch.setattr(first_login.subprocess, "run", lambda step, check: type("r", (), {"returncode": 0})())
+    assert first_login.main() == 0 and stamp.read_text() == "done\n"
+
+
+def test_a_password_hash_is_not_printed(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(first_login, "STAMP", str(tmp_path / "done"))
+    monkeypatch.setattr(first_login, "gather", lambda: (PI, dict(LOCKED, pi=DEFAULT), {"pi"}, DEFAULT, ("pi", OWN),
+                                                         {"/home/pi/quartermaster"}, False))
+    monkeypatch.setattr(first_login.subprocess, "run", lambda step, check: type("r", (), {"returncode": 0})())
+    assert first_login.main() == 0
+    assert capsys.readouterr().out == "usermod -p <hash> pi\n"
+
+
+NOTICE = IMAGE / "default_password_notice.sh"
+
+
+def notice(tmp_path, shadow, record=DEFAULT + "\n"):
+    (tmp_path / "shadow").write_text(shadow)
+    paths = [str(tmp_path / "shadow"), str(tmp_path / "record")]
+    if record is not None:
+        (tmp_path / "record").write_text(record)
+    result = subprocess.run(["sh", str(NOTICE), *paths], capture_output=True, text=True)
+    assert result.returncode == 0 and result.stderr == ""
+    return result.stdout
+
+
+@pytest.mark.skipif(not shutil.which("awk"), reason="needs awk")
+def test_the_login_notice_names_only_logins_that_still_have_the_default_password(tmp_path):
+    rest = ":20000:0:99999:7:::\n"
+    system = "root:*" + rest + SERVICE_USER + ":!" + rest
+    assert notice(tmp_path, system + "pi:" + DEFAULT + rest) == \
+        "\nThe login pi still has the default password. Type passwd to set your own.\n\n"
+    assert notice(tmp_path, system + "pi:!" + DEFAULT + rest) == ""
+    assert notice(tmp_path, system + "pi:" + OWN + rest) == ""
+    assert "The login pi kal still has" in notice(tmp_path, "pi:" + DEFAULT + rest + "kal:" + DEFAULT + rest)
+    assert notice(tmp_path, "pi:" + DEFAULT + rest, record="") == ""
+    assert notice(tmp_path, "pi:" + rest, record="\n") == ""
+    (tmp_path / "record").unlink()
+    assert notice(tmp_path, "pi:" + DEFAULT + rest, record=None) == ""
+
+
+def test_the_login_notice_is_installed_where_every_login_shows_it():
+    script = SCRIPT.read_text()
+    assert NOTICE.read_text().startswith("#!/bin/sh\n") and first_login.HASH_FILE in NOTICE.read_text()
+    assert ('install -D -m 755 "$here/packaging/image/default_password_notice.sh" '
+            '"$mnt/etc/update-motd.d/20-quartermaster-password"') in script
+    assert re.fullmatch(r"[a-zA-Z0-9_-]+", "20-quartermaster-password")
+    assert 'check "default password notice" "$(in_chroot /etc/update-motd.d/20-quartermaster-password | xargs)"' in script
+    assert '"The login $login_user still has the default password. Type passwd to set your own."' in script
+    assert 'check "the notice is shown at login"' in script and "pam_motd" in script
+
+
+def test_pi_reaches_the_logs_through_the_group_and_a_link_in_its_home():
+    script = SCRIPT.read_text()
+    folders = shell_list(script, "log_folders")
+    assert folders == ["logs", "recon", "aircraft"] and shell_list(BOOT.read_text(), "log_folders") == folders
+    assert 'install -d -m 750 -o "$service_id" -g "$service_id" "$mnt$data"\n' in script
+    assert 'install -d -m 750 -o "$service_id" -g "$service_id" "$mnt$data/$folder"' in script
+    assert 'ln -sfn "$data" "$mnt$login_home/quartermaster"' in script
+    assert 'check "logs link"' in script and 'check "$login_user reads $folder"' in script
+    path = settings((IMAGE / "quartermaster-logs.path").read_text())
+    assert path["PathChanged"] == [first_login.DATA + "/" + folder for folder in folders]
+    assert path["WantedBy"] == ["multi-user.target"]
+    service = settings((IMAGE / "quartermaster-logs.service").read_text())
+    assert service["User"] == [SERVICE_USER] and service["Type"] == ["oneshot"]
+    command = service["ExecStart"][0].split()
+    assert command[:1 + len(folders)] == ["-/usr/bin/find"] + path["PathChanged"]
+    assert command[-6:] == "-exec chmod -f g+rX {} +".split()
+    assert 'check "$login_user reads a newly saved log in $folder"' in script
+
+
+def test_every_folder_of_the_readme_logs_table_opens_to_the_login_on_the_image():
+    wanted = set(shell_list(SCRIPT.read_text(), "log_folders"))
+    for doc in (ROOT / "README.md", ROOT / "docs" / "guide.md"):
+        assert set(re.findall(r"`~/quartermaster/(\w+)`", doc.read_text())) == wanted, doc.name
+
+
+def test_a_log_saved_while_nothing_watched_or_in_a_burst_still_opens_to_the_group():
+    service = settings((IMAGE / "quartermaster-logs.service").read_text())
+    first, pause, second = service["ExecStart"]
+    assert first == second and first.startswith("-/usr/bin/find ") and "-ignore_readdir_race" in first.split()
+    assert pause == "/usr/bin/sleep 2"
+    assert service["StartLimitIntervalSec"] == ["0"] and "WantedBy" not in service
+    path = settings((IMAGE / "quartermaster-logs.path").read_text())
+    assert path["Wants"] == ["quartermaster-logs.service"] and path["WantedBy"] == ["multi-user.target"]
+    script = SCRIPT.read_text()
+    assert "quartermaster-logs.path" in shell_list(script, "units") and "quartermaster-logs.service" in script
+
+
+def test_the_folder_is_watched_again_before_the_logs_rule_takes_its_last_look():
+    path = settings((IMAGE / "quartermaster-logs.path").read_text())
+    assert path["Unit"] == ["quartermaster-logs-changed.service"]
+    changed = settings((IMAGE / "quartermaster-logs-changed.service").read_text())
+    assert changed["Type"] == ["oneshot"] and changed["StartLimitIntervalSec"] == ["0"]
+    assert changed["ExecStart"] == ["/usr/bin/sleep 0.2",
+                                    "/usr/bin/systemctl --no-block restart quartermaster-logs.service"]
+    assert "User" not in changed and "WantedBy" not in changed and "RemainAfterExit" not in changed
+    service = settings((IMAGE / "quartermaster-logs.service").read_text())
+    pause = float(service["ExecStart"][1].split()[-1])
+    assert pause >= 5 * float(changed["ExecStart"][0].split()[-1])
+    assert changed["LogLevelMax"] == service["LogLevelMax"] == ["notice"]
+    script = SCRIPT.read_text()
+    assert "quartermaster-logs-changed.service quartermaster-logs.service; do" in script
+    assert "quartermaster-logs-changed.service" not in shell_list(script, "units")
+
+
+def test_a_restart_of_the_logs_rule_during_its_pause_is_a_clean_stop_and_the_first_start_test_proves_it():
+    service = settings((IMAGE / "quartermaster-logs.service").read_text())
+    changed = settings((IMAGE / "quartermaster-logs-changed.service").read_text())
+    assert changed["ExecStart"][-1].split()[-2:] == ["restart", "quartermaster-logs.service"]
+    assert service["Type"] == ["oneshot"] and service["SuccessExitStatus"] == ["SIGTERM"]
+    script = re.sub(r"\s*\\\n\s*", " ", BOOT.read_text())
+    wait = re.search(r'\n    sleep (\d+)\n    check "\$when: saving a log leaves no warning in the journal" '
+                     r'"\$\(as_root "journalctl -b -q -p warning -o cat --no-pager -u quartermaster-logs\.service '
+                     r'-u quartermaster-logs-changed\.service && echo none"\)" none\n', script)
+    assert wait and script.index("a newly saved log in $folder opens to the login") < wait.start()
+    chain = float(changed["ExecStart"][0].split()[-1]) + float(service["ExecStart"][1].split()[-1])
+    assert int(wait.group(1)) >= 2 * chain
+
+
+def test_the_image_check_finds_every_program_the_units_start():
+    script = SCRIPT.read_text()
+    pattern = re.search(r"done < <\(sed -n '([^']+)' ", script).group(1)
+    assert 'in_chroot test -x "$program" < /dev/null || missing+=" $program"' in script
+    units = sorted(IMAGE.glob("quartermaster*.service")) + sorted((ROOT / "packaging").glob("quartermaster*.service"))
+    assert len(units) == 6
+    found = subprocess.run(["sed", "-n", pattern, *map(str, units)], capture_output=True, text=True, check=True)
+    assert set(found.stdout.split()) == {"/usr/bin/python3", "/usr/bin/quartermaster", "/usr/bin/find",
+                                         "/usr/bin/sleep", "/usr/bin/ssh-keygen", "/usr/bin/systemctl"}
+
+
+def test_the_image_check_loads_every_screen_and_button_module_the_hat_code_imports():
+    imports = set()
+    for node in ast.walk(ast.parse((ROOT / "quartermaster" / "ui" / "argon.py").read_text())):
+        if isinstance(node, ast.Import):
+            imports |= {"import " + alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            imports.add("from %s import %s" % (node.module, ", ".join(alias.name for alias in node.names)))
+    outside = {line.replace(" as np", "") for line in imports
+               if line.split()[1].split(".")[0] not in sys.stdlib_module_names}
+    assert "import RPi.GPIO" in outside and len(outside) > 1
+    check = re.search(r'check "the screen and button modules load as \$service_user" "\$\(in_chroot runuser -u '
+                      r'"\$service_user" -- python3 -c \'\n(.*?)\' 2>&1 \| tail -n 1\)" ok\n', SCRIPT.read_text(),
+                      re.S)
+    lines = check.group(1).splitlines()
+    assert outside - {"import RPi.GPIO"} <= set(lines)
+    assert 'print("ok" if importlib.util.find_spec("RPi.GPIO") else "RPi.GPIO is missing")' in lines
+
+
+@pytest.mark.skipif(not shutil.which("find"), reason="needs find")
+def test_the_logs_rule_opens_new_logs_to_the_group_and_then_changes_nothing(tmp_path):
+    service = settings((IMAGE / "quartermaster-logs.service").read_text())
+    parts = service["ExecStart"][0].lstrip("-").split()
+    folders = {part: tmp_path / part.rsplit("/", 1)[1] for part in parts if part.startswith(first_login.DATA + "/")}
+    assert len(folders) == 3
+    for folder in folders.values():
+        (folder / "sub").mkdir(parents=True)
+        for name in ("a.log", "sub/b.json"):
+            (folder / name).write_text("x")
+            (folder / name).chmod(0o600)
+        (folder / "sub").chmod(0o700)
+        folder.chmod(0o700)
+    command = [str(folders.get(part, part)) for part in parts]
+    subprocess.run(command, check=True)
+    for folder in folders.values():
+        assert [(folder / name).stat().st_mode & 0o777 for name in (".", "sub", "a.log", "sub/b.json")] == \
+            [0o750, 0o750, 0o640, 0o640]
+    changed = subprocess.run(command[:-6] + ["-print"], capture_output=True, text=True, check=True).stdout
+    assert changed == ""
+
+
+def test_the_image_is_named_quartermaster_and_answers_to_quartermaster_local():
+    script = SCRIPT.read_text()
+    assert """printf '%s\\n' "$host_name" > "$mnt/etc/hostname\"""" in script
+    assert "avahi-daemon" in script.split("--no-install-recommends install /tmp/argons-quartermaster.deb")[1].split("\n")[0]
+    for label in ('"hostname" "$(cat "$mnt/etc/hostname")" "$host_name"', '"hostname in hosts"',
+                  '"avahi-daemon.service" "$(enabled avahi-daemon.service)" enabled'):
+        assert "check " + label in script, label
+
+
+def test_the_image_only_turns_off_units_a_handheld_does_not_need():
+    script = SCRIPT.read_text()
+    unneeded, kept = shell_list(script, "unneeded"), shell_list(script, "kept")
+    assert set(unneeded) == {"ModemManager.service", "triggerhappy.service", "triggerhappy.socket", "man-db.timer",
+                             "apt-daily.timer", "apt-daily-upgrade.timer", "e2scrub_all.timer", "e2scrub_reap.service"}
+    assert {"NetworkManager.service", "bluetooth.service", "systemd-timesyncd.service", "rpi-resize.service",
+            "regenerate_ssh_host_keys.service", "cloud-init-local.service", "cloud-init-network.service",
+            "cloud-config.service", "cloud-final.service"} <= set(kept)
+    assert not set(unneeded) & set(kept)
+    for word in ("NetworkManager", "bluetooth", "timesyncd", "cloud", "resize", "ssh", "avahi", "getty", "quartermaster"):
+        assert not [unit for unit in unneeded if word in unit], word
+    assert re.findall(r"systemctl disable (\S+)", script) == ['"$unit"', "argonpodd.service"]
+    assert "printf 'disable %s\\n' \"${unneeded[@]}\" > \"$mnt/etc/systemd/system-preset/50-quartermaster.preset\"" in script
+    assert 'check "$unit still on" "$(enabled "$unit")" enabled' in script
+    assert 'check "root file system grows on first start" "$(enabled rpi-resize.service)" enabled' in script
+    assert "governor" not in script
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+def test_the_image_script_parses_and_refuses_bad_arguments():
+    subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
+    for args in (["--hat", "st7735-128", "--deb", "x.deb"], ["--wat"]):
+        result = subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True)
+        assert result.returncode == 2 and "--deb build/argons-quartermaster_" in result.stderr
+    result = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True)
+    assert result.returncode == 1 and "no package at ''" in result.stderr
+    if shutil.which("shellcheck"):
+        subprocess.run(["shellcheck", str(SCRIPT)], check=True)
+
+
+def test_the_first_start_test_checks_the_names_the_image_really_uses():
+    script, build = BOOT.read_text(), SCRIPT.read_text()
+    assert script.startswith("#!/usr/bin/env bash\n") and "\nset -euo pipefail\n" in script
+    assert BOOT.stat().st_mode & 0o111
+    assert "trap cleanup EXIT" in script and "losetup -d" in script and "umount" in script
+    assert re.search(r"^service_user=(\S+)$", script, re.M).group(1) == SERVICE_USER
+    assert re.search(r"^data=(\S+)$", script, re.M).group(1) == first_login.DATA
+    login = re.search(r"^login_user=(\S+) login_password=(\S+) login_id=\d+ host_name=(\S+)$", build, re.M)
+    assert "\nuser=%s password=%s name=%s\n" % login.groups() in script
+    assert first_login.STAMP in script
+    notice = "still has the default password"
+    assert notice in (IMAGE / "default_password_notice.sh").read_text() and "grep -c '%s'" % notice in script
+    for unit in ("quartermaster-logs.path", "quartermaster-first-login.service", "quartermaster-logs.service"):
+        assert unit in script and (IMAGE / unit).is_file(), unit
+    assert 'is-enabled "quartermaster@$service_user.service"' in script
+    for name in ("kernel8.img", "initramfs8", "bcm2710-rpi-3-b.dtb", "cmdline.txt"):
+        assert name in script
+    assert "-machine raspi3b" in script and "-no-reboot" in script
+    assert 'hostfwd=tcp:127.0.0.1:$port-:22' in script and "0.0.0.0" not in script
+    assert script.count("\ntake_boot_files\n") == 2 and "partscan" not in script
+    assert 'mcopy -n -i "$disk@@$(partition 1)" "::$file" "$work/$file"' in script
+    assert "grep -qx 'dtoverlay=argon-pod'" in script and "::overlays/argon-pod.dtbo" in script
+    assert re.search(r"^image='' .* hat=argon-pod$", script, re.M)
+    assert '"Cannot open %s display or controls: %s"' in (ROOT / "quartermaster" / "__main__.py").read_text()
+    assert 'grep -c "^Cannot open $hat display or controls: "' in script
+    assert "grep -q 'Permission denied'" in script and "<<< 'exit 0'" in script
+    assert script.count('"$(refused ') == 3 and "&& echo open || echo refused" not in script
+
+
+def test_a_failed_first_start_test_ends_with_its_failed_checks_and_never_asks_for_a_password():
+    script = BOOT.read_text()
+    assert 'failures+=("$1: expected \'$3\', got \'$2\'")' in script
+    assert 'printf \'FAIL  %s\\n\' "${failures[@]}"' in script
+    halt = re.search(r"^halted\(\) \{ grep -aqE '([^']+)' ", script, re.M).group(1)
+    assert "sed -nE '1,/%s/p' \"$console\"" % halt in script
+    assert '[ "$starts" -gt 0 ] && [ "$booted" = no ] && [ -f "$disk" ] && show_card_journal' in script
+    assert not re.search(r"\bsudo (?!-n |-S -p '' )", script.replace("command -v sudo >", ""))
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+def test_the_first_start_test_parses_and_refuses_bad_arguments(tmp_path):
+    subprocess.run(["bash", "-n", str(BOOT)], check=True)
+    for args in (["--wat"], ["--image"], ["--image", str(BOOT), "--wait"]):
+        result = subprocess.run(["bash", str(BOOT), *args], capture_output=True, text=True)
+        assert result.returncode == 2 and "--image build/images/" in result.stderr, args
+    for args, message in (([], "no image at ''"), (["--image", str(tmp_path / "none.img.xz")], "no image at"),
+                          (["--image", str(BOOT), "--port", "ssh"], "whole numbers"),
+                          (["--image", str(BOOT), "--wait", "1.5"], "whole numbers")):
+        result = subprocess.run(["bash", str(BOOT), *args], capture_output=True, text=True)
+        assert result.returncode == 1 and message in result.stderr, args
+    assert not list(tmp_path.iterdir())
+    if shutil.which("shellcheck"):
+        subprocess.run(["shellcheck", str(BOOT)], check=True)
+
+
+def test_the_service_account_is_one_the_radio_helper_accepts_and_leaves_room_for_login_users():
+    script = SCRIPT.read_text()
+    service_id = int(re.search(r"^service_id=(\d+)$", script, re.M).group(1))
+    spec = importlib.util.spec_from_file_location("radiod_for_image", ROOT / "packaging" / "radiod.py")
+    radiod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(radiod)
+    import grp
+    try:
+        target = grp.getgrnam(radiod.GROUP).gr_gid
+    except KeyError:
+        target = 4242
+        radiod.grp = type("grp", (), {"getgrnam": staticmethod(lambda name: type("g", (), {"gr_gid": target}))})
+    assert radiod.peer_allowed(service_id, service_id, members=[service_id, target])
+    assert not radiod.peer_allowed(999, 999, members=[999, target])
+    assert service_id >= 1000 and service_id + 1 >= 60000
+    assert "[UG]ID_MAX" in script and "LAST_[UG]ID" in script and "$((service_id - 1))" in script
+
+
+def test_the_app_account_has_a_name_no_login_is_given_by_accident():
+    script = SCRIPT.read_text()
+    assert SERVICE_USER == first_login.GROUP == "_quartermaster"
+    assert SERVICE_USER.startswith("_") and re.fullmatch(r"[a-z_][a-z0-9_]*", SERVICE_USER)
+    assert not re.fullmatch(r"[a-z][a-z0-9-]*", SERVICE_USER)
+    assert 'groupadd --gid "$service_id" "$service_user"' in script
+    assert 'useradd --uid "$service_id" --gid "$service_user" --home-dir /var/lib/quartermaster' in script
+    assert 'for taken in "$service_user" quartermaster; do' in script
+    for label in ('"$service_user uid and group"', '"the name quartermaster is free for a login"',
+                  '"the logs rule runs as $service_user"', '"the Wi-Fi scan rule is for $service_user"',
+                  '"the power-off rule is for $service_user"', '"radio helper accepts $service_user"',
+                  '"systemd accepts the Quartermaster units"'):
+        assert "check " + label in script, label
+    assert not re.search(r"(useradd|groupadd|getent (passwd|group)|runuser -u|id -\w+|shadow_of) quartermaster\b",
+                         script.replace('in "$service_user" quartermaster; do', "").replace(
+                             "in_chroot getent passwd quartermaster; in_chroot getent group quartermaster", ""))
+    unit = (ROOT / "packaging" / "quartermaster@.service").read_text()
+    assert "User=%i\n" in unit and "%I" not in unit
+
+
+@pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="needs systemd-analyze")
+@pytest.mark.parametrize("user", ["_quartermaster", "pi", "kal-pi", "my_user"])
+def test_systemd_takes_the_app_unit_for_any_user_name(tmp_path, user):
+    units = tmp_path / "etc" / "systemd" / "system"
+    units.mkdir(parents=True)
+    shutil.copy(ROOT / "packaging" / "quartermaster@.service", units)
+    result = subprocess.run(["systemd-analyze", "verify", "--man=no", "--root=%s" % tmp_path,
+                             "quartermaster@%s.service" % user], capture_output=True, text=True)
+    report = result.stdout + result.stderr
+    if "nitialize manager" in report:
+        pytest.skip("systemd-analyze cannot run here")
+    assert "Invalid user" not in report and "fatal error" not in report, report
+
+
+def test_the_image_unblocks_wifi_that_raspberry_pi_os_blocks_until_a_country_is_set():
+    script = SCRIPT.read_text()
+    assert '"$mnt"/var/lib/systemd/rfkill/*:wlan' in script and 'echo 0 > "$state"' in script
+    assert "Wi-Fi rfkill saved state" in script
+
+
+def test_the_radios_start_switched_on_and_the_image_sets_no_country():
+    script = SCRIPT.read_text()
+    rule = [line for line in (IMAGE / "radios-on.conf").read_text().splitlines() if not line.startswith("#")]
+    assert rule == ["options rfkill default_state=1"]
+    installed = re.search(r'radios-on\.conf" "\$mnt/etc/modprobe\.d/([^"]+)"', script).group(1)
+    assert sorted(["rfkill_default.conf", installed])[-1] == installed and installed.endswith(".conf")
+    assert "--show-depends rfkill" in script and "grep -o 'default_state=[0-9]*' | tail -n 1)\" default_state=1" in script
+    assert "sed -i 's/^WirelessEnabled=.*/WirelessEnabled=true/'" in script
+    for label in ('"radios start switched on with $kernel"', '"a kernel was checked for the radio switch"',
+                  '"NetworkManager has Wi-Fi switched on"', '"the image sets no Wi-Fi country"'):
+        assert "check " + label in script, label
+    for forbidden in ("iw reg set", "do_wifi_country \"", "ieee80211_regdom=$", "REGDOMAIN="):
+        assert forbidden not in script, forbidden
+    assert "Wi-Fi and Bluetooth start switched on. No Wi-Fi country is set" in script
+
+
+COUNTRY_NOTICE = IMAGE / "wifi_country_notice.sh"
+
+
+def country_notice(*rules):
+    result = subprocess.run(["sh", str(COUNTRY_NOTICE), *rules], capture_output=True, text=True)
+    assert result.returncode == 0 and result.stderr == ""
+    return result.stdout
+
+
+def test_the_login_hint_for_the_wifi_country_shows_only_while_none_is_set():
+    world = "global\ncountry 00: DFS-UNSET\n\t(2402 - 2472 @ 40), (N/A, 20), (N/A)\n\nphy#0\ncountry US: DFS-FCC\n"
+    shown = country_notice(world)
+    assert "No Wi-Fi country is set" in shown and shown.endswith("  sudo raspi-config nonint do_wifi_country US\n\n")
+    assert shown.startswith("\n") and len(shown.splitlines()) == 6
+    assert country_notice("global\ncountry US: DFS-FCC\n\nphy#0\ncountry 00: DFS-UNSET\n") == ""
+    assert country_notice("country DE: DFS-ETSI\n") == ""
+    assert country_notice("") == "" and country_notice("nl80211 not found.\n") == ""
+
+
+def test_the_wifi_country_hint_is_installed_next_to_the_password_notice():
+    script = SCRIPT.read_text()
+    assert COUNTRY_NOTICE.stat().st_mode & 0o111 and COUNTRY_NOTICE.read_text().startswith("#!/bin/sh\n")
+    assert ('install -D -m 755 "$here/packaging/image/wifi_country_notice.sh" '
+            '"$mnt/etc/update-motd.d/21-quartermaster-wifi-country"') in script
+    assert re.fullmatch(r"[a-zA-Z0-9_-]+", "21-quartermaster-wifi-country")
+    for label in ('"Wi-Fi country hint without a country"', '"Wi-Fi country hint with a country"',
+                  '"raspi-config sets the Wi-Fi country"'):
+        assert "check " + label in script, label
+    assert "iw reg get" in COUNTRY_NOTICE.read_text() and "iw reg set" not in COUNTRY_NOTICE.read_text()
+
+
+REPLACE = ROOT / "tools" / "replace_release_assets.sh"
+FAKE_GH = r"""#!/usr/bin/env bash
+set -euo pipefail
+store=$FAKE_RELEASE
+echo "$*" >> "$store/calls"
+case "$1 $2" in
+    "api repos/o/r/releases/tags/pi-v1.2.8") echo 7 ;;
+    "release upload")
+        [ -z "${FAIL_ON:-}" ] || [[ $4 != *"$FAIL_ON"* ]] || exit 1
+        name=$(basename "$4"); id=$(($(cat "$store/next_id") + 1)); echo "$id" > "$store/next_id"
+        cp -L "$4" "$store/assets/$id"; echo "$name" > "$store/assets/$id.name" ;;
+    "api --paginate")
+        python3 -I -c 'import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+print(json.dumps([{"id": int(f.stem), "name": f.read_text().strip()} for f in sorted(d.glob("*.name"))]))' \
+            "$store/assets" > "$store/listing"
+        want=$(sed -n 's/.*select(.name == "\(.*\)").*/\1/p' <<< "$5")
+        python3 -I -c 'import json, sys
+print("\n".join(str(a["id"]) for a in json.load(open(sys.argv[1])) if a["name"] == sys.argv[2]))' "$store/listing" "$want" ;;
+    "api -X")
+        id=${4##*/}
+        if [ "$3" = DELETE ]; then rm "$store/assets/$id" "$store/assets/$id.name"
+        else echo "${6#name=}" > "$store/assets/$id.name"; fi ;;
+    *) echo "unexpected gh $*" >&2; exit 3 ;;
+esac
+"""
+
+
+def fake_release(tmp_path, files):
+    store = tmp_path / "release"
+    (store / "assets").mkdir(parents=True)
+    (store / "next_id").write_text("0")
+    for number, (name, body) in enumerate(files.items(), 1):
+        (store / "assets" / str(number)).write_text(body)
+        (store / "assets" / ("%d.name" % number)).write_text(name)
+    (store / "next_id").write_text(str(len(files)))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(FAKE_GH)
+    (bin_dir / "gh").chmod(0o755)
+    return store, bin_dir
+
+
+def assets(store):
+    return {f.read_text().strip(): (store / "assets" / f.stem).read_text() for f in (store / "assets").glob("*.name")}
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+@pytest.mark.parametrize("fail_on", ["", "quartermaster-imager.json"])
+def test_release_assets_are_only_swapped_after_every_upload_succeeded(tmp_path, fail_on):
+    import os
+    store, bin_dir = fake_release(tmp_path, {"a.img.xz": "old a", "quartermaster-imager.json": "old list",
+                                             "SHA256SUMS": "keep"})
+    new = tmp_path / "new"
+    new.mkdir()
+    (new / "a.img.xz").write_text("new a")
+    (new / "quartermaster-imager.json").write_text("new list")
+    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), GH_REPO="o/r", FAKE_RELEASE=str(store),
+               FAIL_ON=fail_on)
+    result = subprocess.run(["bash", str(REPLACE), "pi-v1.2.8", str(new / "a.img.xz"),
+                             str(new / "quartermaster-imager.json")], env=env, capture_output=True, text=True)
+    found = assets(store)
+    if fail_on:
+        assert result.returncode != 0
+        assert found["a.img.xz"] == "old a" and found["quartermaster-imager.json"] == "old list"
+    else:
+        assert result.returncode == 0, result.stderr
+        assert found == {"a.img.xz": "new a", "quartermaster-imager.json": "new list", "SHA256SUMS": "keep"}
+        calls = (store / "calls").read_text().splitlines()
+        uploads = [i for i, call in enumerate(calls) if call.startswith("release upload")]
+        deletes = [i for i, call in enumerate(calls) if call.startswith("api -X DELETE")]
+        renames = [i for i, call in enumerate(calls) if call.startswith("api -X PATCH")]
+        assert len(uploads) == 2 and len(deletes) == 2 and len(renames) == 2
+        assert max(uploads) < min(deletes)
+        assert calls[renames[-1]].endswith("name=quartermaster-imager.json --silent")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_every_workflow_action_is_pinned_by_commit():
+    for workflow in WORKFLOWS.glob("*.yml"):
+        for line in workflow.read_text().splitlines():
+            if line.strip().startswith(("uses:", "- uses:")):
+                assert re.search(r"uses: [\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d", line), (workflow.name, line)
+
+
+
+
+
+
+RUNNER_UBUNTU = """Types: deb
+URIs: mirror+file:/etc/apt/apt-mirrors.txt
+Suites: noble noble-updates noble-backports
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: mirror+file:/etc/apt/apt-mirrors.txt
+Suites: noble-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+"""
+PLAIN_UBUNTU = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\n"
+
+
+@pytest.mark.parametrize("ubuntu", [RUNNER_UBUNTU, PLAIN_UBUNTU], ids=["runner mirror list", "plain archive"])
+@pytest.mark.parametrize("broken, works", [("microsoft-prod.list", True), ("ubuntu.sources", False)])
+def test_a_broken_package_source_of_the_runner_does_not_stop_the_image_build(tmp_path, ubuntu, broken, works):
+    yaml = pytest.importorskip("yaml")
+    jobs = yaml.safe_load((WORKFLOWS / "release.yml").read_text())["jobs"]
+    for job, name in (("image", "Install the image tools"), ("boot", "Install the emulator")):
+        run = next(step["run"] for step in jobs[job]["steps"] if step.get("name") == name)
+        update = run[:run.index("sudo apt-get install -y ")]
+        assert update.startswith("sudo apt-get update || {\n") and update.rstrip().endswith("sudo apt-get update\n}")
+        sources, bin_dir = tmp_path / job / "sources", tmp_path / job / "bin"
+        sources.mkdir(parents=True)
+        bin_dir.mkdir()
+        (sources / "ubuntu.sources").write_text(ubuntu)
+        (sources / "microsoft-prod.list").write_text("deb [arch=amd64] https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
+        (sources / "github_git-lfs.list").write_text("deb https://packagecloud.io/github/git-lfs/ubuntu/ noble main\n")
+        (bin_dir / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
+        (bin_dir / "apt-get").write_text(
+            '#!/bin/sh\necho "$*" >> "$LOG"\n[ "$1" = update ] || exit 0\n'
+            '[ -e "$SOURCES/$BROKEN" ] && exit 100\nexit 0\n')
+        for tool in ("sudo", "apt-get"):
+            (bin_dir / tool).chmod(0o755)
+        log = tmp_path / job / "apt.log"
+        env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), LOG=str(log), SOURCES=str(sources),
+                   BROKEN=broken)
+        script = update.replace("/etc/apt/sources.list.d", str(sources))
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], env=env,
+                                capture_output=True, text=True)
+        assert log.read_text().splitlines() == ["update", "update"], name
+        assert "::warning::A package source of the runner failed." in result.stdout
+        assert sorted(path.name for path in sources.iterdir()) == ["ubuntu.sources"], name
+        assert (sources / "ubuntu.sources").read_text() == ubuntu
+        assert result.returncode == (0 if works else 100), (name, result.stdout, result.stderr)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def meta(version="1.3.0", **extra):
+    found = {"name": imager_os_list.image_name(version), "version": version, "hat": "argon-pod",
+             "base_image": "2025-11-24-raspios-trixie-armhf-lite.img.xz", "init_format": "cloudinit-rpi",
+             "extract_size": 3000000000, "extract_sha256": SHA, "image_download_size": 700000000,
+             "image_download_sha256": SHA, "release_date": "2026-11-29"}
+    found["file"] = found["name"] + ".img.xz"
+    found.update(extra)
+    return found
+
+
+def test_the_image_is_named_after_the_argon_pod():
+    assert imager_os_list.image_name("1.3.0") == "argons-quartermaster-1.3.0-argon-pod"
+    for version in ("", "1.3.0 x", "../1"):
+        with pytest.raises(ValueError):
+            imager_os_list.image_name(version)
+    assert 'name=$(python3 "$here/tools/imager_os_list.py" --image-name "$version")' in SCRIPT.read_text()
+
+
+def test_the_imager_list_points_at_the_release_assets_of_this_repo():
+    listing = imager_os_list.os_list([meta()], "valleytechsolutions/ARGONs-Quartermaster", "v1.3.0")["os_list"]
+    assert len(listing) == 1
+    item = listing[0]
+    assert item["name"] == "ARGON's Quartermaster 1.3.0 for the Argon POD 2.8\" display"
+    assert item["url"] == ("https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/download/v1.3.0/"
+                           "argons-quartermaster-1.3.0-argon-pod.img.xz")
+    assert item["devices"] == ["pi3-32bit"] and item["website"].endswith("/v1.3.0/docs/guide.md")
+    assert item["icon"].endswith("/v1.3.0/packaging/icon.png") and (ROOT / "packaging" / "icon.png").is_file()
+
+
+@pytest.mark.parametrize("bad, tag", [({"hat": "st7735-128"}, "v1.3.0"), ({}, "pi-v1.3.0"), ({}, "v1.2.9"),
+                                      ({"file": "x.img.xz"}, "v1.3.0"), ({"extract_sha256": "x"}, "v1.3.0"),
+                                      ({"image_download_size": 0}, "v1.3.0")])
+def test_the_imager_list_refuses_metadata_that_does_not_match(bad, tag):
+    with pytest.raises(ValueError):
+        imager_os_list.os_list([meta(**bad)], "o/r", tag)
+
+
+def test_the_manifest_names_the_zero_2_w_and_fetches_the_list(tmp_path, capsys):
+    manifest = imager_os_list.manifest("o/r", "v1.3.0")
+    assert [device["name"] for device in manifest["imager"]["devices"]] == ["Raspberry Pi Zero 2 W"]
+    assert manifest["os_list"][0]["name"] == "ARGON's Quartermaster 1.3.0"
+    assert manifest["os_list"][0]["subitems_url"] == "https://github.com/o/r/releases/download/v1.3.0/" + \
+        imager_os_list.LIST
+    with pytest.raises(ValueError):
+        imager_os_list.manifest("o/r", "pi-v1.3.0")
+    path = tmp_path / "image.json"
+    path.write_text(json.dumps(meta()))
+    assert imager_os_list.main(["--repo", "o/r", "--tag", "v1.3.0", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out)["os_list"][0]["name"].startswith("ARGON's")
+    with pytest.raises(SystemExit):
+        imager_os_list.main(["--repo", "o/r", "--tag", "v1.3.0"])
+
+
+def test_the_release_publishes_only_after_the_image_started_in_an_emulated_pi():
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"package", "image", "boot", "publish"}
+    assert set(jobs["publish"]["needs"]) == {"package", "image", "boot"}
+    assert jobs["publish"]["if"] == "${{ !inputs.practice }}"
+    assert [case["options"] for case in jobs["boot"]["strategy"]["matrix"]["include"]] == ["", "--imager"]
+    text = (WORKFLOWS / "release.yml").read_text()
+    assert text.count("gh release create") == 1 and '--target "$GITHUB_SHA"' in text
+    for asset in ('"$image"', '"$image.sha256"', '"argons-quartermaster_${VERSION}_all.deb"', "SHA256SUMS",
+                  "quartermaster-imager.json", imager_os_list.MANIFEST):
+        assert asset in text.split("gh release create")[1], asset
+    assert "pytest" in text and "pyflakes" in text
+
+
+def test_the_power_rule_only_lets_the_service_user_switch_the_pi_off():
+    rule = (IMAGE / "50-quartermaster-power.rules").read_text()
+    assert re.findall(r'action\.id == "([^"]+)"', rule) == ["org.freedesktop.login1.power-off",
+                                                             "org.freedesktop.login1.power-off-multiple-sessions"]
+    assert re.findall(r'subject\.user == "([^"]+)"', rule) == [SERVICE_USER]
+    assert rule.count("polkit.Result.YES") == 1 and "reboot" not in rule and "isInGroup" not in rule
+    assert '"$here/packaging/image/50-quartermaster-power.rules"' in SCRIPT.read_text()
+
+
+def test_the_overlay_keeps_the_screen_on_ce0_and_puts_touch_on_ce1_with_its_pen_line(tmp_path):
+    source = (IMAGE / "argon-pod-overlay.dts").read_text()
+    for line in ('compatible = "ti,ads7846";', "reg = <1>;", "interrupts = <17 2>;", "pendown-gpio = <&gpio 17 1>;",
+                 "ti,x-plate-ohms = /bits/ 16 <60>;"):
+        assert line in source, line
+    assert "tft9341" not in source and "fbtft" not in source
+    if shutil.which("dtc"):
+        subprocess.run(["dtc", "-@", "-q", "-I", "dts", "-O", "dtb", "-o", str(tmp_path / "a.dtbo"),
+                        str(IMAGE / "argon-pod-overlay.dts")], check=True)
