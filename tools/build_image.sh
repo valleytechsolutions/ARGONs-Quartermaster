@@ -19,7 +19,7 @@ base_url=${QM_BASE_URL:-https://downloads.raspberrypi.com/raspios_lite_armhf_lat
 hat=argon-pod deb='' base='' out=$here/build/images grow_mb=1536
 service_id=59999
 service_user=_quartermaster
-groups_wanted=(video input render dialout gpio spi i2c bluetooth netdev plugdev audio quartermaster-radio)
+groups_wanted=(input dialout gpio spi bluetooth netdev plugdev audio quartermaster-radio)
 units=(quartermaster-radio.socket "quartermaster@$service_user.service"
        quartermaster-first-login.service quartermaster-ssh-keys.service quartermaster-logs.path)
 login_user=pi login_password=pi login_id=1000 host_name=quartermaster
@@ -34,7 +34,7 @@ data=/var/lib/quartermaster/quartermaster
 touch_overlay=dtoverlay=argon-pod
 overlay_source=packaging/image/argon-pod-overlay.dts
 board_dtb=bcm2710-rpi-zero-2-w.dtb
-log_folders=(logs recon aircraft)
+log_folders=(logs recon aircraft listen)
 
 die() { echo "build_image: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
@@ -215,7 +215,7 @@ in_chroot apt-get "${apt_options[@]}" full-upgrade
 
 log "Installing $(basename "$deb")"
 cp "$deb" "$mnt/tmp/argons-quartermaster.deb"
-in_chroot apt-get "${apt_options[@]}" --no-install-recommends install /tmp/argons-quartermaster.deb avahi-daemon
+in_chroot apt-get "${apt_options[@]}" --no-install-recommends install /tmp/argons-quartermaster.deb avahi-daemon python3-lgpio
 in_chroot apt-get -y autoremove --purge
 
 log "Setting up the $service_user service account"
@@ -297,8 +297,8 @@ printf 'disable %s\n' "${unneeded[@]}" > "$mnt/etc/systemd/system-preset/50-quar
 log "Configuring the Argon POD screen, touch, buttons and autostart"
 install -D -m 644 "$here/packaging/image/50-quartermaster-wifi-scan.rules" \
     "$mnt/etc/polkit-1/rules.d/50-quartermaster-wifi-scan.rules"
-install -D -m 644 "$here/packaging/image/50-quartermaster-power.rules" \
-    "$mnt/etc/polkit-1/rules.d/50-quartermaster-power.rules"
+install -D -m 644 "$here/packaging/image/51-quartermaster-wifi-join.rules" \
+    "$mnt/etc/polkit-1/rules.d/51-quartermaster-wifi-join.rules"
 in_chroot systemctl enable "${units[@]}"
 in_chroot systemctl disable argonpodd.service 2>/dev/null || true
 install -d -m 755 "$mnt/etc/quartermaster"
@@ -369,8 +369,8 @@ for index in "$mnt"/lib/modules/*/modules.dep; do
         grep -c 'drivers/spi/spidev\.ko')" 1
 done
 check "Argon's own button daemon is absent" "$(find "$mnt/etc/systemd" "$mnt/lib/systemd" -name 'argonpodd*' -printf '%f ')" ""
-check "the power-off rule is for $service_user" "$(grep -o 'subject\.user == "[^"]*"' \
-    "$mnt/etc/polkit-1/rules.d/50-quartermaster-power.rules")" "subject.user == \"$service_user\""
+check "the power and update rule is for $service_user" "$(grep -c 'subject\.user != "'"$service_user"'"' \
+    "$mnt/usr/share/polkit-1/rules.d/50-argons-quartermaster.rules")" 1
 for unit in "${units[@]}"; do
     check "$unit" "$(in_chroot systemctl is-enabled "$unit" 2>/dev/null || true)" enabled
 done
@@ -378,15 +378,26 @@ check "app import as $service_user" "$(in_chroot runuser -u "$service_user" -- /
     'cd /usr/lib/quartermaster/app && exec python3 -c "import quartermaster; print(quartermaster.__version__)"')" \
     "$version"
 check "the screen and button modules load as $service_user" "$(in_chroot runuser -u "$service_user" -- python3 -c '
+import atexit
 import importlib.util
+import os
+import tempfile
+gpio_dir = tempfile.TemporaryDirectory(prefix="quartermaster-gpio-check-")
+atexit.register(gpio_dir.cleanup)
+os.chdir(gpio_dir.name)
+os.environ.pop("LG_WD", None)
+import gpiod
 import numpy
+import pyte
+from PIL import Image
 from spidev import SpiDev
 from gpiozero import Button
+from gpiozero.pins.lgpio import LGPIOFactory
 assert hasattr(SpiDev(), "writebytes2")
 print("ok" if importlib.util.find_spec("RPi.GPIO") else "RPi.GPIO is missing")' 2>&1 | tail -n 1)" ok
 check "the Argon screen code loads as $service_user" "$(in_chroot runuser -u "$service_user" -- /bin/sh -c \
-    'cd /usr/lib/quartermaster/app && exec python3 -c "from quartermaster.ui import argon; print(argon.PROFILE)"')" \
-    argon-pod
+    'cd /usr/lib/quartermaster/app && exec python3 -c "from quartermaster.ui import argon, argon_pod, argon_terminal; print(argon_pod.WIDTH)"')" \
+    320
 check "$service_user uid and group" "$(in_chroot id -u "$service_user"):$(in_chroot id -gn "$service_user")" \
     "$service_id:$service_user"
 check "the name quartermaster is free for a login" \
@@ -395,6 +406,9 @@ check "the logs rule runs as $service_user" "$(grep '^User=' "$mnt/etc/systemd/s
     "User=$service_user"
 check "the Wi-Fi scan rule is for $service_user" "$(grep -o 'subject\.user == "[^"]*"' \
     "$mnt/etc/polkit-1/rules.d/50-quartermaster-wifi-scan.rules")" "subject.user == \"$service_user\""
+check "the Home Wi-Fi rule is for $service_user" "$(grep -o 'subject\.user == "[^"]*"' \
+    "$mnt/etc/polkit-1/rules.d/51-quartermaster-wifi-join.rules")" "subject.user == \"$service_user\""
+check "the update helper is installed" "$(test -f "$mnt/usr/lib/quartermaster/argon-update.py" && echo yes)" yes
 check "radio helper accepts $service_user" "$(in_chroot python3 -I -c '
 import pwd, sys
 sys.path.insert(0, "/usr/lib/quartermaster")
@@ -417,7 +431,7 @@ check "NetworkManager has Wi-Fi switched on" "$(grep -s '^WirelessEnabled=' \
     "$mnt/var/lib/NetworkManager/NetworkManager.state" | grep -v '=true$' | tr '\n' ' ')" ""
 check "the image sets no Wi-Fi country" "$(grep -c 'cfg80211\.ieee80211_regdom=' "$mnt/boot/firmware/cmdline.txt")" 0
 member_of=" $(in_chroot id -nG "$service_user") "
-for group in video gpio spi dialout netdev bluetooth quartermaster-radio; do
+for group in input gpio spi dialout netdev bluetooth quartermaster-radio; do
     if in_chroot getent group "$group" >/dev/null; then
         check "$service_user in $group" "$([[ $member_of == *" $group "* ]] && echo yes || echo no)" yes
     fi

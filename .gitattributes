@@ -1,0 +1,9 @@
+# Firmware images must keep their exact bytes and must not be rendered as text diffs.
+*.bin binary
+
+# Debian executes these extensionless scripts directly through their Linux shebangs.
+packaging/postinst text eol=lf
+packaging/prerm text eol=lf
+
+# The update helper runs as root and is started directly through its shebang.
+packaging/argon-update.py text eol=lf

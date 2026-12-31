@@ -1,5 +1,8 @@
 import csv
+import errno
+from datetime import datetime, timezone
 import functools
+import gc
 import io
 import os
 import shutil
@@ -8,14 +11,19 @@ import stat
 import subprocess
 import threading
 import time
+import tracemalloc
+import types
 
 import pytest
 
-from quartermaster import engine, wigle
-from quartermaster.engine import Wardrive
-from quartermaster.wifi import parse_iw_scan
-from tests.fakes import NO_FIX, QuietFleet, cards, networks, on_a_card
-from tests.test_core import SCAN, FIX, NOW
+from quartermaster.logbook import gnss, tracker, wigle
+from quartermaster.logbook.gnss import GPS
+from quartermaster.modes import engine
+from quartermaster.modes.engine import Wardrive
+from quartermaster.radio.wifi import parse_iw_scan
+from quartermaster.system import hardware, performance
+from tests.fakes import NO_FIX, Clock, QuietFleet, cards, networks, on_a_card
+from tests.test_core import NO_COUNTRY, NO_RMC_FIX, PHY, SCAN, FIX, NOW, gga, one_radio, rmc
 
 
 class FakeGPS:
@@ -98,6 +106,18 @@ def test_no_fix_means_no_rows_and_no_file(tmp_path):
     assert list((tmp_path / "logs").iterdir()) == []
     status = drive.status()
     assert status["waiting_for_fix"] and status["elapsed"] == 0 and status["log"] == ""
+
+
+def test_a_wardrive_start_asks_iw_again_so_a_wifi_country_set_since_counts(tmp_path, monkeypatch):
+    _, asked, said = one_radio(tmp_path, monkeypatch)
+    said[0] = NO_COUNTRY
+    assert hardware.wifi_adapters()[0]["bands"] == ["2.4", "5"]
+    said[0] = PHY
+    drive = Wardrive(dict(TRACK), FakeGPS(FIX), root=tmp_path, fleet=QuietFleet, clock=lambda: NOW)
+    drive.start()
+    assert [a["bands"] for a in drive.adapters] == [a["bands"] for a in drive._scanning] == [["2.4", "5", "6"]]
+    assert len(asked) == 2
+    drive.stop()
 
 
 class Alerts:
@@ -191,6 +211,73 @@ def test_a_fix_lost_during_the_drive_pauses_logging_but_not_the_timer_or_the_cou
     assert not status["waiting_for_fix"] and drive._started == started and status["elapsed"] > 0
     assert status["wifi"] == 5 and status["rows"] == 3 and drive.skipped_no_fix == 5
     drive.stop()
+
+
+def test_rows_take_the_gps_time_and_height_whichever_sentence_came_last(tmp_path):
+    gps = GPS()
+    gps.update(rmc("210000"))
+    drive = Wardrive(dict(TRACK), gps, root=tmp_path, adapters=ADAPTERS, fleet=QuietFleet,
+                     clock=lambda: NOW - 3 * 86400)
+    drive.start()
+    heard = networks(2)
+    gps.update(gga("210000"))
+    drive._wifi_sink(heard[:1], ADAPTERS[0])
+    gps.update(gga("210001"))
+    gps.update(rmc("210001"))
+    drive._wifi_sink(heard[1:], ADAPTERS[0])
+    drive.stop()
+    rows = rows_of(drive.log_path)
+    assert [(row[3], row[9]) for row in rows] == [("2026-11-29 21:00:00", "12.5"), ("2026-11-29 21:00:01", "12.5")]
+    assert drive.log_path.name == "quartermaster_20261129-210000.wigle.csv"
+
+
+def test_a_drive_that_waits_for_the_first_fix_logs_it_with_the_gps_time(tmp_path):
+    gps = GPS()
+    drive = Wardrive(dict(TRACK), gps, root=tmp_path, adapters=ADAPTERS, fleet=QuietFleet,
+                     clock=lambda: NOW - 3 * 86400)
+    drive.start()
+    heard = networks(1)
+    gps.update(NO_RMC_FIX)
+    gps.update(gga("210000"))
+    drive._wifi_sink(heard, ADAPTERS[0])
+    assert drive.waiting and drive.log_path is None
+    gps.update(rmc("210000"))
+    drive._wifi_sink(heard, ADAPTERS[0])
+    drive.stop()
+    assert [(row[3], row[9]) for row in rows_of(drive.log_path)] == [("2026-11-29 21:00:00", "12.5")]
+    assert drive.log_path.name == "quartermaster_20261129-210000.wigle.csv"
+
+
+def test_every_field_of_every_row_is_right_with_a_1_hz_stream_of_rmc_and_gga_in_either_order(tmp_path, monkeypatch):
+    clock = Clock(1000.0)
+    monkeypatch.setattr(gnss, "time", types.SimpleNamespace(monotonic=clock))
+    for burst in ((("RMC", 0.1), ("GGA", 0.3)), (("GGA", 0.1), ("RMC", 0.6))):
+        gps, heard, expected, height = GPS(), iter(networks(20, seed=5)), [], None
+        drive = Wardrive(dict(TRACK), gps, root=tmp_path / burst[0][0], adapters=ADAPTERS, fleet=QuietFleet,
+                         clock=lambda: NOW - 3 * 86400)
+        for second in range(5):
+            minutes, alt = "%08.5f" % (4.683 + second / 100), "%.1f" % (12.5 + second)
+            for kind, offset in burst:
+                clock.now = 1000.0 + second + offset
+                if kind == "RMC":
+                    gps.update(rmc("2100%02d" % second, lat="25" + minutes))
+                else:
+                    gps.update(gga("2100%02d" % second, alt=alt, lat="25" + minutes))
+                    height = alt
+                if second == 0:
+                    continue
+                if drive.state != "running":
+                    drive.start()
+                net = next(heard)
+                clock.now += 0.05
+                drive._wifi_sink([net], ADAPTERS[0])
+                expected.append([net["bssid"].lower(), net["ssid"], net["capabilities"],
+                                 "2026-11-29 21:00:%02d" % second, str(net["channel"]), str(net["frequency"]),
+                                 str(net["rssi"]), "%.7f" % (25 + float(minutes) / 60), "-77.3431200", height, "4.0",
+                                 "", "", "WIFI"])
+        drive.stop()
+        assert rows_of(drive.log_path) == expected and len(expected) == 8
+        assert drive.log_path.name == "quartermaster_20261129-210001.wigle.csv"
 
 
 def test_bluetooth_heard_while_waiting_is_logged_once_heard_again_with_the_fix(tmp_path):
@@ -295,9 +382,29 @@ def test_header_only_logs_are_pruned(tmp_path):
     assert wigle.prune_empty(tmp_path) == [empty] and full.exists() and not empty.exists()
 
 
+def test_a_track_log_cut_by_a_power_loss_loses_only_its_half_row_at_the_next_start(tmp_path):
+    path = tmp_path / "quartermaster_20260101-000002.wigle.csv"
+    w = wigle.WigleWriter(path)
+    for n in range(3):
+        w.write("WIFI", {"mac": "AA:BB:CC:DD:EE:%02X" % n, "name": "net %d" % n}, -60, FIX, NOW + n)
+    w.close()
+    whole = path.read_bytes()
+    path.write_bytes(whole[:-30])
+    half = tmp_path / "quartermaster_20260101-000003.wigle.csv"
+    w = wigle.WigleWriter(half)
+    w.write("WIFI", {"mac": "AA:BB:CC:DD:EE:09"}, -60, FIX, NOW)
+    w.close()
+    half.write_bytes(half.read_bytes()[:-10])
+    assert wigle.prune_empty(tmp_path) == [half]
+    kept = path.read_bytes()
+    assert kept.endswith(b"\n") and whole.startswith(kept) and wigle.data_rows(path) == 2
+    assert all(wigle._fields(line + "\n") for line in path.read_text().splitlines()[2:])
+    assert wigle.prune_empty(tmp_path) == [] and path.read_bytes() == kept
+
+
 def test_fleet_adds_and_drops_adapters_live():
     import threading
-    from quartermaster.wifi import WifiFleet
+    from quartermaster.radio.wifi import WifiFleet
     seen, ready = [], threading.Event()
 
     class Scanner:
@@ -326,7 +433,85 @@ def test_fleet_adds_and_drops_adapters_live():
     assert fleet.status() == []
 
 
-def test_an_all_day_drive_makes_room_in_memory_and_still_summarises_every_device(tmp_path, monkeypatch):
+@pytest.mark.parametrize("gap", [False, True])
+def test_a_replacement_using_the_same_interface_waits_for_the_old_scan(gap):
+    from quartermaster.radio.wifi import AdapterScanner, WifiFleet
+
+    old = dict(ADAPTERS[0], phy="phy1", label="first radio")
+    new = dict(old, phy="phy2", label="replacement radio")
+    old_started, release_old, received = threading.Event(), threading.Event(), threading.Event()
+    heard, scan_threads = [], []
+
+    class Scanner(AdapterScanner):
+        def scan(self):
+            scan_threads.append(threading.current_thread())
+            if self.adapter["phy"] == "phy1":
+                old_started.set()
+                release_old.wait(5)
+            return [self.adapter["phy"]]
+
+    def sink(networks, adapter):
+        heard.append((networks, adapter["label"]))
+        received.set()
+
+    fleet = WifiFleet([old], sink, interval=60, scanner=Scanner)
+    fleet.start()
+    try:
+        assert old_started.wait(2)
+        original = fleet.scanners[0]
+        if gap:
+            fleet.refresh([])
+            assert fleet.scanners == []
+        fleet.refresh([new])
+        replacement = fleet.scanners[0]
+        assert replacement is not original
+        assert fleet.status()[0]["label"] == new["label"]
+        updated = dict(new, label="updated label", bands=["2.4", "5"])
+        fleet.refresh([updated])
+        assert fleet.scanners == [replacement] and fleet.status()[0]["bands"] == updated["bands"]
+        release_old.set()
+        assert received.wait(2)
+        assert heard == [(["phy2"], "updated label")]
+        assert len(scan_threads) == 2 and scan_threads[0] is scan_threads[1]
+    finally:
+        release_old.set()
+        fleet.stop()
+
+
+def test_stop_does_not_wait_for_the_wifi_sweep_in_progress_and_keeps_every_row_and_count(tmp_path, monkeypatch):
+    from quartermaster.radio import wifi
+    monkeypatch.setattr(wifi.shutil, "which", lambda name: "/usr/bin/" + name)
+    dumps, sweeping = [], threading.Event()
+
+    def runner(args, **_):
+        if args[:1] == ["iw"] and args[-1] == "scan":
+            return subprocess.CompletedProcess(args, 255, "", "command failed: Operation not permitted (-1)")
+        if args[-1] != "dump":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        dumps.append(args)
+        if len(dumps) > 2:
+            sweeping.set()
+        return subprocess.CompletedProcess(args, 0, (SCAN if len(dumps) <= 2 else "").encode(), b"")
+
+    class Scanner(wifi.AdapterScanner):
+        def __init__(self, adapter):
+            super().__init__(adapter, runner=runner)
+            self.poll_seconds, self.sweep_timeout = 0.05, 5.0
+
+    drive = Wardrive(dict(TRACK), FakeGPS(FIX), root=tmp_path, adapters=ADAPTERS[:1],
+                     fleet=functools.partial(wifi.WifiFleet, scanner=Scanner), clock=lambda: NOW)
+    drive.start()
+    assert sweeping.wait(3)
+    before = drive.status()
+    began = time.monotonic()
+    drive.stop()
+    assert time.monotonic() - began < 1
+    after = drive.status()
+    assert (before["wifi"], before["rows"]) == (after["wifi"], after["rows"]) == (2, 2)
+    assert sorted(row[0] for row in rows_of(drive.log_path)) == ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:03"]
+
+
+def test_an_all_day_drive_makes_room_in_memory_and_still_summarizes_every_device(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "MAX_TRACKED", 10)
     clock = [NOW]
     drive = Wardrive(dict(TRACK), FakeGPS(FIX), root=tmp_path, adapters=ADAPTERS, fleet=QuietFleet,
@@ -337,7 +522,9 @@ def test_an_all_day_drive_makes_room_in_memory_and_still_summarises_every_device
     clock[0] += 600
     drive._wifi_sink(heard[25:], ADAPTERS[0])
     drive._tidy()
-    assert len(drive.tracker.devices) == 15 and drive.status()["wifi"] == 40     # the 25 left behind are let go
+    # Recent arrivals also obey the rich-state budget; the disk summary keeps
+    # retired visits rather than leaving all 15 recent records resident.
+    assert len(drive.tracker.devices) == 8 and drive.status()["wifi"] == 40
     clock[0] += 600
     drive._wifi_sink(heard[:1], ADAPTERS[0])                                     # heard again: logged as new
     drive.stop()
@@ -350,7 +537,7 @@ def test_the_log_and_the_summary_are_on_disk_under_their_names_when_the_wardrive
     real, synced = os.fsync, []
 
     def fsync(fd):
-        if os.readlink("/proc/self/fd/%d" % fd).startswith(str(tmp_path)):
+        if os.readlink("/proc/self/fd/%d" % fd).startswith(str(tmp_path / "logs")):
             folder = os.path.samestat(os.fstat(fd), os.stat(tmp_path / "logs"))
             assert folder or stat.S_ISREG(os.fstat(fd).st_mode)
             synced.append(("folder" if folder else os.fstat(fd).st_size,
@@ -366,7 +553,12 @@ def test_the_log_and_the_summary_are_on_disk_under_their_names_when_the_wardrive
     drive.stop()
     sizes = [(tmp_path / "logs" / name).stat().st_size for name in (log, summary)]
     assert sizes[0] > header and sizes[1] > 0
-    assert synced[2:] == [(sizes[0], [log]), (sizes[1], ["." + summary, log]), ("folder", [summary, log])]
+    report = performance.path_for(drive.log_path)
+    temporary = synced[-2][1][0]
+    assert temporary.startswith("." + report.name + ".") and temporary.endswith(".tmp")
+    assert synced[2:] == [(sizes[0], [log]), (sizes[1], ["." + summary, log]), ("folder", [summary, log]),
+                          (report.stat().st_size, [temporary, summary, log]),
+                          ("folder", [report.name, summary, log])]
 
 
 def test_the_last_rows_reach_the_disk_without_waiting_for_the_next_row(tmp_path, monkeypatch, later):
@@ -676,7 +868,8 @@ def test_a_part_left_without_a_row_goes_at_once_and_the_summary_is_named_after_a
     assert drive.rows == 20 and len(drive.log_paths) == 1 and drive.log_path != first
     assert len(whole(drive.log_path)) == 20 and len(summary_of(drive.log_path)) == 30
     assert sorted(path.name for path in (tmp_path / "logs").iterdir()) == [
-        "quartermaster_20261118-110810.summary.csv", "quartermaster_20261118-110810.wigle.csv"]
+        "quartermaster_20261118-110810.performance.json", "quartermaster_20261118-110810.summary.csv",
+        "quartermaster_20261118-110810.wigle.csv"]
 
 
 def test_a_part_without_a_row_that_cannot_be_removed_is_no_longer_listed(tmp_path, monkeypatch, later):
@@ -785,7 +978,8 @@ def test_rows_that_arrive_after_the_stop_are_not_written_anywhere(tmp_path):
     files = sorted(path.name for path in (tmp_path / "logs").iterdir())
     drive._wifi_sink(networks(9)[5:], ADAPTERS[0])
     assert drive.writer is None and drive.rows == 5 and len(whole(drive.log_path)) == 5
-    assert sorted(path.name for path in (tmp_path / "logs").iterdir()) == files and len(files) == 2
+    assert sorted(path.name for path in (tmp_path / "logs").iterdir()) == files and len(files) == 3
+    assert performance.path_for(drive.log_path).name in files
 
 
 def test_a_row_that_arrives_as_the_stop_lets_go_of_the_log_is_not_written_either(tmp_path):
@@ -807,7 +1001,8 @@ def test_a_row_that_arrives_as_the_stop_lets_go_of_the_log_is_not_written_either
     drive._lock = lock = Lock(drive._lock)
     drive.stop()
     assert lock.let_go == ["stopped"] and drive.writer is None and drive.rows == 5
-    assert [len(whole(path)) for path in drive.log_paths] == [5] and len(list((tmp_path / "logs").iterdir())) == 2
+    assert [len(whole(path)) for path in drive.log_paths] == [5] and len(list((tmp_path / "logs").iterdir())) == 3
+    assert performance.read(drive.log_path)["rows"] == 5
 
 
 def long_drive(tmp_path, monkeypatch):
@@ -840,8 +1035,9 @@ def test_devices_let_go_before_the_first_row_are_not_set_aside(tmp_path, monkeyp
     assert list((tmp_path / "logs").iterdir()) == [] and drive.failed == ""
 
 
-def test_a_summary_that_cannot_be_written_is_said_and_leaves_nothing_hidden(tmp_path, monkeypatch):
-    drive, _ = long_drive(tmp_path, monkeypatch)
+def test_a_summary_that_cannot_be_written_is_said_and_retains_its_fragments(tmp_path, monkeypatch):
+    drive, aside = long_drive(tmp_path, monkeypatch)
+    before = aside.read_bytes()
     settle, settled = engine._settle, []
 
     def full(*args, **kwargs):
@@ -854,7 +1050,9 @@ def test_a_summary_that_cannot_be_written_is_said_and_leaves_nothing_hidden(tmp_
     monkeypatch.setattr(engine, "_settle", record)
     drive.stop()
     assert drive.failed == "Cannot write the summary: No space left on device" and drive.error == ""
-    assert settled == [[drive.log_path.name]] == [[path.name for path in (tmp_path / "logs").iterdir()]]
+    assert settled == []  # There was no successful replacement to flush.
+    assert set((tmp_path / "logs").iterdir()) == {drive.log_path, aside}
+    assert aside.read_bytes() == before
     assert len(whole(drive.log_path)) == 30
 
 
@@ -863,7 +1061,9 @@ def test_a_summary_fails_without_stopping_the_stop(tmp_path, monkeypatch):
     aside.write_bytes(b"\xff\xfe\n")
     drive.stop()
     assert drive.failed.startswith("Cannot write the summary: 'utf-8'") and drive.state == "stopped"
-    assert [path.name for path in (tmp_path / "torn" / "logs").iterdir()] == [drive.log_path.name]
+    assert sorted(path.name for path in (tmp_path / "torn" / "logs").iterdir()) == [
+        aside.name, performance.path_for(drive.log_path).name, drive.log_path.name]
+    assert aside.read_bytes() == b"\xff\xfe\n"
     drive, aside = long_drive(tmp_path / "stuck", monkeypatch)
     real = type(aside).unlink
 
@@ -902,10 +1102,12 @@ def test_rows_that_were_lost_are_what_is_said_whatever_else_went_wrong(tmp_path,
         return real(path, *args, **kwargs)
 
     def left_behind(found):
-        drive._wifi_sink(found, ADAPTERS[0])
-        clock[0] += 600
         with monkeypatch.context() as patch:
             patch.setattr(os, "open", no_room)
+            # Pressure retirement also happens at the scan-batch boundary.
+            # Reject its append there, not only on the later upkeep pass.
+            drive._wifi_sink(found, ADAPTERS[0])
+            clock[0] += 600
             drive._tidy()
     left_behind(heard[:30])
     assert (drive.error, drive.failed) == ("", "Cannot write the summary: No space left on device")
@@ -913,6 +1115,13 @@ def test_rows_that_were_lost_are_what_is_said_whatever_else_went_wrong(tmp_path,
     drive._sync()
     on_a_card(drive.writer, room=0, error=OSError(5, "Input/output error"))
     drive._wifi_sink(heard[30:60], ADAPTERS[0])
+    # Summary storage recovered for this batch. Its accepted retirement rows
+    # remain useful evidence even when the separate main-log buffer later fails.
+    aside = drive._aside
+    fragment = aside.read_bytes()
+    retired = list(csv.reader(io.StringIO(fragment.decode("utf-8"))))
+    assert [row[0] for row in retired] == [net["bssid"].lower() for net in heard[:52]]
+    assert all(len(row) == len(engine.SUMMARY_COLUMNS) and row[9:11] == ["1", "1"] for row in retired)
     later(5)
     drive._sync()
     assert drive.error == drive.failed == "Cannot write the log: Input/output error" and drive.rows == 30
@@ -921,7 +1130,10 @@ def test_rows_that_were_lost_are_what_is_said_whatever_else_went_wrong(tmp_path,
     monkeypatch.setattr(os, "open", no_room)
     drive.stop()
     assert (drive.error, drive.failed) == ("", "Cannot write the log: Input/output error")
-    assert len(drive.log_paths) == 2 and set((tmp_path / "logs").iterdir()) == set(drive.log_paths)
+    assert len(drive.log_paths) == 2
+    assert [len(whole(path)) for path in drive.log_paths] == [30, 30]
+    assert aside.read_bytes() == fragment
+    assert set((tmp_path / "logs").iterdir()) == set(drive.log_paths) | {aside}
 
 
 def test_a_folder_that_cannot_be_put_on_disk_does_not_stop_the_log(tmp_path, monkeypatch):
@@ -947,7 +1159,14 @@ def test_a_folder_that_cannot_be_put_on_disk_does_not_stop_the_log(tmp_path, mon
                              clock=lambda: NOW)
             drive.start()
             drive.stop()
-        assert (drive.error, drive.failed) == ("", "") and len(whole(drive.log_path)) == 3
+            # stop() leaves the optional name-cache save in the background.
+            # Settle that worker before measuring log descriptor cleanup.
+            assert drive.wifi_names.close(timeout=2.0)
+        assert drive.error == "" and len(whole(drive.log_path)) == 3
+        if root == "open":
+            assert "log folder" in drive.failed and drive.write_fault == "failed"
+        else:
+            assert drive.failed == ""
         assert drive.log_path.with_name(drive.log_path.name.replace("wigle", "summary")).exists()
         assert len(os.listdir("/proc/self/fd")) == open_before
 
@@ -1039,20 +1258,33 @@ def test_a_long_noisy_drive_keeps_only_the_closest_and_furthest_row_of_each_devi
             drive._tidy()
     journal = wigle.journal_path(drive.log_path)
     assert journal.exists() and not drive.log_path.exists() and drive.status()["rows"] > 0
-    assert len(drive.tracker.devices) < 45 == drive.status()["wifi"] + drive.status()["ble"]
+    assert len(drive.tracker.devices) <= 30
+    # This deliberately undersized budget retires even recently heard records.
+    # Returning identities keep the established live-visit counting semantics;
+    # the saved rows below must still deduplicate to exactly 45 identities.
+    assert drive.status()["wifi"] + drive.status()["ble"] == drive.tracker.made >= 45
+    # This simulation advances event time, not the writer's monotonic sync clock.
+    # Flush explicitly before inspecting disk instead of relying on Python's buffer size.
+    drive.writer.sync(force=True)
     assert len(rows_of(journal)) > 2 * len(seen)
     drive.stop()
     rows = whole(drive.log_path)
     assert len(rows) == drive.rows == drive.status()["rows"] and not journal.exists()
     assert [row[3] for row in rows] == sorted(row[3] for row in rows)
     found = per_device(rows)
-    assert set(found) == set(seen) and all(len(kept) <= 2 for kept in found.values())
+    assert len(found) == 45 and set(found) == set(seen) and all(len(kept) <= 2 for kept in found.values())
     for key, kept in found.items():
         assert sorted(as_points(kept)) == sorted(expected_ends(seen[key])), key
     summary = summary_of(drive.log_path)
-    assert {(row["Type"], row["MAC"]): int(row["LogRows"]) for row in summary} == {k: len(v) for k, v in found.items()}
+    counts = {}
+    for row in summary:
+        key = row["Type"], row["MAC"]
+        counts[key] = counts.get(key, 0) + int(row["LogRows"])
+    assert len(summary) == drive.tracker.made
+    assert counts == {k: len(v) for k, v in found.items()}
     assert sorted(path.name for path in (tmp_path / "logs").iterdir()) == [
-        "quartermaster_20261118-110640.summary.csv", "quartermaster_20261118-110640.wigle.csv"]
+        "quartermaster_20261118-110640.performance.json", "quartermaster_20261118-110640.summary.csv",
+        "quartermaster_20261118-110640.wigle.csv"]
 
 
 def test_a_device_heard_once_or_always_alike_gets_one_row(tmp_path):
@@ -1123,12 +1355,12 @@ def test_rows_that_only_say_the_car_moved_are_not_kept_even_in_the_journal(tmp_p
 
 
 def test_the_journal_is_hidden_from_uploads_the_logs_list_and_pruning(tmp_path):
-    from quartermaster import uploads
+    from quartermaster.online import uploads
     drive, clock = closest_and_furthest(tmp_path)
     drive._wifi_sink(networks(20), ADAPTERS[0])
     journal = wigle.journal_path(drive.log_path)
     assert journal.name == ".quartermaster_20261118-110640.wigle.csv.part" and drive.active_log() == journal
-    assert [path.name for path in (tmp_path / "logs").iterdir()] == [journal.name]
+    assert {path.name for path in (tmp_path / "logs").iterdir()} == {journal.name, journal.name + ".owners"}
     assert list((tmp_path / "logs").glob(wigle.LOG_GLOB)) == [] and wigle.prune_empty(tmp_path / "logs") == []
     assert uploads.Uploader(tmp_path, {}, active=lambda: None).logs() == [] and journal.exists()
     assert drive.status()["rows"] == 20 and drive.status()["log"] == str(drive.log_path)
@@ -1165,7 +1397,7 @@ def test_the_log_appears_only_once_it_is_whole_and_on_disk_and_then_the_journal_
 
 
 def test_a_journal_that_reaches_the_rotation_size_becomes_a_log_of_its_own(tmp_path, monkeypatch):
-    from quartermaster import uploads
+    from quartermaster.online import uploads
     monkeypatch.setattr(engine, "ROTATE_BYTES", 3000)
     drive, clock = closest_and_furthest(tmp_path)
     heard = networks(60)
@@ -1221,6 +1453,98 @@ def test_a_part_is_finished_away_from_the_scanners_so_that_none_waits_for_it(tmp
     assert {int(row["LogRows"]) for row in summary_of(first)} == {1}
 
 
+def test_logged_never_drops_when_a_part_ends_in_the_middle_of_the_rows_it_is_given(tmp_path, monkeypatch):
+    drive, clock = closest_and_furthest(tmp_path)
+    heard = networks(300)
+    for rssi in (-60, -62):
+        drive._wifi_sink([dict(net, rssi=rssi) for net in heard], ADAPTERS[0])
+        clock[0] += 1
+    monkeypatch.setattr(engine, "ROTATE_BYTES", drive.writer.size * 3 // 2)
+    first, logged = drive.log_path, [drive.status()["rows"]]
+    drive._flush_extremes()
+    logged.append(drive.status()["rows"])
+    drive._parts.join()
+    logged.append(drive.status()["rows"])
+    drive.stop()
+    logged.append(drive.status()["rows"])
+    assert logged == [300, 600, 600, 600] == [300] + [len(whole(first))] * 3 and drive.log_paths == [first]
+
+
+def test_logged_never_drops_for_a_row_counted_while_another_scan_ends_the_part(tmp_path, monkeypatch):
+    drive, clock = closest_and_furthest(tmp_path)
+    heard = networks(51)
+    drive._wifi_sink(heard[:49], ADAPTERS[0])
+    monkeypatch.setattr(engine, "ROTATE_BYTES", drive.writer.size + 10)
+    ends_to, other = drive._ends_to, threading.Thread(target=drive._wifi_sink, args=(heard[50:], ADAPTERS[0]))
+
+    def ends_meanwhile(writer):
+        other.start()
+        other.join(0.3)
+        ends_to(writer)
+    monkeypatch.setattr(drive, "_ends_to", ends_meanwhile)
+    drive._wifi_sink(heard[49:50], ADAPTERS[0])
+    other.join()
+    logged = [drive.status()["rows"]]
+    drive._parts.join()
+    logged.append(drive.status()["rows"])
+    drive.stop()
+    logged.append(drive.status()["rows"])
+    assert logged == [51, 51, 51] == [sum(len(whole(path)) for path in drive.log_paths)] * 3
+
+
+def test_logged_read_while_a_part_ends_and_while_it_is_counted_never_drops(tmp_path, monkeypatch):
+    drive, clock = closest_and_furthest(tmp_path)
+    heard = networks(41)
+    drive._wifi_sink(heard[:40], ADAPTERS[0])
+    tracker, first, logged = drive.tracker, drive.log_path, [drive.status()["rows"]]
+    reset_part, add_rows = tracker.reset_part, tracker.add_rows
+
+    def read_then_reset():
+        logged.append(drive.status()["rows"])
+        return reset_part()
+
+    def read_then_add(counts):
+        logged.append(drive.status()["rows"])
+        add_rows(counts)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "ROTATE_BYTES", drive.writer.size + 10)
+        patch.setattr(tracker, "reset_part", read_then_reset)
+        patch.setattr(tracker, "add_rows", read_then_add)
+        drive._wifi_sink(heard[40:], ADAPTERS[0])
+        drive._parts.join()
+    logged.append(drive.status()["rows"])
+    drive.stop()
+    assert logged == [40, 41, 41, 41] == [40] + [len(whole(first))] * 3
+
+
+def test_the_devices_kept_in_memory_fit_in_about_40_mb_as_the_cardputerzero_has_little_to_spare():
+    for extremes in (False, True):
+        heard = tracker.Tracker(accuracy=wigle.accuracy_m, extremes=extremes)
+        count = 3000
+        gc.collect()
+        tracemalloc.start()
+        try:
+            for i in range(count):
+                mac = "AA:BB:%02X:%02X:%02X:%02X" % (i >> 16 & 255, i >> 8 & 255, i & 255, extremes)
+                for sighting in range(4):
+                    fix = dict(FIX, latitude=FIX["latitude"] + sighting / 1e4, longitude=FIX["longitude"] - i / 1e6)
+                    when = NOW + i + sighting / 4
+                    if i % 2:
+                        heard.observe(tracker.WIFI, mac, -60 - 7 * sighting, when, fix, name="Network %d" % i,
+                                      security="WPA2", capabilities="".join(("[WPA2-PSK-CCMP]", "[ESS]")),
+                                      channel=6, frequency=2437, band="2.4")
+                    else:
+                        heard.observe(tracker.BLE, mac, -60 - 7 * sighting, when, fix, name="Tag %d" % i,
+                                      capabilities="Misc [LE]", extra=76)
+                if i % 100 == 99:
+                    heard.take_extremes()
+            each = tracemalloc.get_traced_memory()[0] / count
+        finally:
+            tracemalloc.stop()
+        cap = min(engine.MAX_TRACKED, engine.MAX_TRACKED_EXTREMES) if extremes else engine.MAX_TRACKED
+        assert 600 < each < 1600 and each * cap < 45e6, (extremes, each, cap)
+
+
 def test_with_closest_and_furthest_fewer_devices_are_kept_in_memory(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "MAX_TRACKED_EXTREMES", 10)
     drive, clock = closest_and_furthest(tmp_path)
@@ -1230,6 +1554,22 @@ def test_with_closest_and_furthest_fewer_devices_are_kept_in_memory(tmp_path, mo
     assert len(drive.tracker.devices) == 8
     drive.stop()
     assert len(summary_of(drive.log_path)) == 20 and drive.rows == 20
+
+
+def test_a_device_let_go_from_memory_and_heard_again_in_the_same_part_never_lowers_logged(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, "MAX_TRACKED_EXTREMES", 10)
+    drive, clock = closest_and_furthest(tmp_path)
+    heard = networks(20)
+    for rssi in (-60, -70):
+        drive._wifi_sink([dict(net, rssi=rssi) for net in heard], ADAPTERS[0])
+    clock[0] += 600
+    drive._tidy()
+    assert len(drive.tracker.devices) == 8
+    for rssi in (-65, -75, -50):
+        drive._wifi_sink([dict(net, rssi=rssi) for net in heard], ADAPTERS[0])
+    live = drive.status()["rows"]
+    drive.stop()
+    assert live == drive.status()["rows"] == len(whole(drive.log_path)) == 40
 
 
 def test_a_journal_left_by_a_power_cut_is_finished_at_the_next_start(tmp_path):
@@ -1275,6 +1615,73 @@ def test_a_log_that_cannot_be_compacted_keeps_its_journal_for_the_next_start(tmp
     assert len(whole(log)) == 20 and not journal.exists()
 
 
+@pytest.mark.parametrize("damage", ["preheader", "columns", "missing-header", "complete-row", "torn-only", "empty"])
+def test_invalid_journal_is_retained_and_stop_reports_save_failure(tmp_path, damage):
+    drive, clock = closest_and_furthest(tmp_path)
+    hear(drive, clock, -60)
+    drive._flush_extremes()
+    drive.writer.sync(force=True)
+    log, journal = drive.log_path, wigle.journal_path(drive.log_path)
+    original = journal.read_bytes()
+    lines = original.splitlines(keepends=True)
+    damaged = {
+        "preheader": b"Not a recording\n" + b"".join(lines[1:]),
+        "columns": lines[0] + b"Wrong columns\n" + b"".join(lines[2:]),
+        "missing-header": b"".join(lines[1:]),
+        "complete-row": b"".join(lines[:2]) + b"Unparseable observation\n",
+        "torn-only": b"".join(lines[:2]) + lines[2][:20],
+        "empty": b"",
+    }[damage]
+    journal.write_bytes(damaged)
+
+    drive.stop()
+
+    assert drive.state == "stopped" and drive.write_fault == "failed"
+    assert drive.failed == "Cannot write the log: Recording journal is invalid; original kept"
+    assert drive.status()["failed"] == drive.failed and drive.log_path is None
+    assert journal.read_bytes() == damaged and not log.exists()
+    assert engine.leftovers(drive.logs)
+    assert not list(drive.logs.glob("*.summary.csv"))
+    assert not list(drive.logs.glob("*.performance.json"))
+    # Startup retry must neither silently erase the evidence nor pretend recovery succeeded.
+    assert engine.recover(drive.logs) == 0
+    assert journal.read_bytes() == damaged and not log.exists()
+
+
+def test_mixed_journal_still_salvages_valid_rows(tmp_path):
+    drive, clock = closest_and_furthest(tmp_path)
+    hear(drive, clock, -60)
+    drive._flush_extremes()
+    drive.writer.sync(force=True)
+    log, journal = drive.log_path, wigle.journal_path(drive.log_path)
+    journal.write_bytes(journal.read_bytes() + b"Unparseable observation\n")
+    drive.stop()
+    assert drive.state == "stopped" and not drive.failed
+    assert drive.log_path == log and not journal.exists()
+    assert len(whole(log)) == drive.rows == 1
+    assert summary_of(log)[0]["LogRows"] == "1"
+    assert performance.path_for(log).exists()
+
+
+def test_valid_header_only_journal_still_finishes_without_a_recording(tmp_path):
+    log = tmp_path / "quartermaster_20261118-110640.wigle.csv"
+    journal = wigle.journal_path(log)
+    wigle.WigleWriter(journal).close()
+    assert engine._compact(journal) == {}
+    assert not journal.exists() and not log.exists()
+
+
+def test_explicit_discard_still_removes_a_damaged_journal(tmp_path):
+    drive, clock = closest_and_furthest(tmp_path)
+    hear(drive, clock, -60)
+    drive.writer.sync(force=True)
+    journal = wigle.journal_path(drive.log_path)
+    journal.write_bytes(b"Not a recording\n")
+    drive.discard()
+    assert drive.discarded and not drive.failed and not journal.exists()
+    assert not list(drive.logs.glob("*quartermaster*"))
+
+
 def test_a_journal_that_storage_refuses_is_finished_and_the_next_row_starts_a_new_log(tmp_path, later):
     drive, heard = closest_and_furthest(tmp_path)[0], networks(70)
     drive._wifi_sink(heard[:30], ADAPTERS[0])
@@ -1305,7 +1712,8 @@ def test_a_journal_without_a_row_left_leaves_no_log_and_its_name_is_not_used_aga
     later(5)
     drive._sync()
     assert drive.failed == "Cannot write the log: Input/output error" and drive.log_paths == [] and drive.rows == 0
-    assert list((tmp_path / "logs").iterdir()) == []
+    assert {path.name for path in (tmp_path / "logs").iterdir()} == {
+        "." + first.name + ".part.owners", "." + first.name + ".part.summary-rows.sqlite"}
     drive._wifi_sink(heard[2:], ADAPTERS[0])
     drive.stop()
     assert drive.log_path != first and drive.log_path.name.endswith("-1.wigle.csv") and len(whole(drive.log_path)) == 1
@@ -1397,13 +1805,13 @@ def test_a_part_that_cannot_be_compacted_counts_no_rows_and_loses_no_summary_lin
     assert drive.rows == sum(len(kept) for kept in rows.values()) > 0
     summary = summary_of(drive.log_path)
     assert len(summary) == 45
-    for row in summary[12:]:
+    for row in summary:
         assert int(row["LogRows"]) == len(rows.get(("WIFI", row["MAC"]), [])), row["MAC"]
     assert {row["LogRows"] for row in summary[12:20]} == {"0"}
 
 
 def sky_drive(tmp_path, gps=None, sdr=True, fleet=FakeFleet, **cfg):
-    from quartermaster import adsb
+    from quartermaster.aircraft import adsb
     from tests.fakes import FakeRtlAdsb
     fake = FakeRtlAdsb()
     receiver = functools.partial(adsb.Receiver, launcher=fake,
@@ -1442,7 +1850,7 @@ def test_an_aircraft_heard_only_while_waiting_for_the_fix_is_not_counted(tmp_pat
 
 
 def test_aircraft_are_heard_beside_wifi_and_written_beside_the_wigle_log_at_the_stop(tmp_path):
-    from quartermaster import adsb
+    from quartermaster.aircraft import adsb
     from tests.fakes import plane
     drive, fake = sky_drive(tmp_path)
     wait_for(lambda: fake.processes)
@@ -1458,6 +1866,7 @@ def test_aircraft_are_heard_beside_wifi_and_written_beside_the_wigle_log_at_the_
     assert drive.log_path.name == "quartermaster_20261118-110640.wigle.csv" and not drive.failed
     assert sorted(p.name for p in (tmp_path / "logs").iterdir()) == [
         "quartermaster_20261118-110640.aircraft.csv", "quartermaster_20261118-110640.aircraft.json.gz",
+        "quartermaster_20261118-110640.performance.json",
         "quartermaster_20261118-110640.summary.csv", "quartermaster_20261118-110640.wigle.csv"]
 
 
@@ -1473,7 +1882,7 @@ def test_with_aircraft_off_no_receiver_is_made(tmp_path):
 
 
 def test_without_the_stick_the_wardrive_logs_wifi_as_ever_and_says_why_no_aircraft(tmp_path):
-    from quartermaster import adsb
+    from quartermaster.aircraft import adsb
     drive, fake = sky_drive(tmp_path, sdr=False)
     wait_for(lambda: drive.status()["adsb"]["state"] == adsb.NO_DONGLE)
     assert drive.status()["rows"] == 3 and fake.started == []
@@ -1518,7 +1927,7 @@ def test_aircraft_count_from_the_first_fix(tmp_path):
 
 
 def test_aircraft_left_in_a_journal_by_a_power_cut_are_finished_at_the_next_start(tmp_path):
-    from quartermaster import adsb
+    from quartermaster.aircraft import adsb
     from tests.fakes import plane
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -1534,7 +1943,7 @@ def test_aircraft_left_in_a_journal_by_a_power_cut_are_finished_at_the_next_star
 
 
 def test_with_aircraft_on_a_wardrive_starts_without_wifi_or_bluetooth(tmp_path):
-    from quartermaster import adsb
+    from quartermaster.aircraft import adsb
     from tests.fakes import FakeRtlAdsb
     fake = FakeRtlAdsb()
     receiver = functools.partial(adsb.Receiver, launcher=fake,
@@ -1555,26 +1964,54 @@ def test_with_aircraft_on_a_wardrive_starts_without_wifi_or_bluetooth(tmp_path):
 
 
 def test_finishing_a_journal_keeps_where_rows_start_not_the_rows_themselves(tmp_path):
-    import tracemalloc
+    import json
+    from pathlib import Path
+    import sys
+    import textwrap
 
-    def peak(name, devices=1000):
-        journal = tmp_path / (".quartermaster_20261118-11064%d.wigle.csv.part" % len(name))
+    # Each compaction starts with a fresh interpreter and collected free lists:
+    # otherwise the second run can reuse allocations made by the first, while
+    # unrelated pytest workers can contribute to process-wide traced peaks.
+    measure = textwrap.dedent("""\
+        import gc
+        import json
+        from pathlib import Path
+        import sys
+        import tracemalloc
+        from quartermaster.logbook import wigle
+
+        journal = Path(sys.argv[1])
+        gc.collect()
+        tracemalloc.start()
+        kept = wigle.compact(journal, wigle.log_of(journal))
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        print(json.dumps({"peak": peak, "devices": len(kept), "counts": sorted(set(kept.values()))}))
+        """)
+
+    def peak(payload, devices=1000):
+        journal = tmp_path / (".quartermaster_20261118-110640-%d.wigle.csv.part" % len(payload))
         lines = [",".join(wigle.pre_header()) + "\n", ",".join(wigle.COLUMNS) + "\n"]
         for i in range(devices):
             for k, rssi in enumerate((-50, -70, -88)):
-                lines.append("aa:bb:cc:dd:%02x:%02x,%s,[ESS],2026-11-18 11:%02d:%02d,6,2437,%d,25.1,-77.3,10,4.5,,,"
-                             "WIFI\n" % (i >> 8, i & 255, name, k, i % 60, rssi))
-        journal.write_text("".join(lines))
-        tracemalloc.start()
-        try:
-            kept = wigle.compact(journal, wigle.log_of(journal))
-            return tracemalloc.get_traced_memory()[1], kept
-        finally:
-            tracemalloc.stop()
-    short, kept = peak("N")
-    long, _ = peak("N" * 300)
-    assert len(kept) == 1000 and set(kept.values()) == {2}
-    assert long - short < 1000 * 300
+                # The latest SSID/auth are required per-device metadata. Vary
+                # RCOIs instead: output preserves it by rereading the selected
+                # row, so its length must not multiply retained row storage.
+                lines.append("aa:bb:cc:dd:%02x:%02x,N,[ESS],2026-11-18 11:%02d:%02d,6,2437,%d,25.1,-77.3,10,4.5,%s,,"
+                             "WIFI\n" % (i >> 8, i & 255, k, i % 60, rssi, payload))
+        journal.write_text("".join(lines), encoding="utf-8")
+        finished = subprocess.run([sys.executable, "-c", measure, str(journal)], check=True,
+                                  cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30)
+        result = json.loads(finished.stdout)
+        assert result["devices"] == devices and result["counts"] == [2]
+        saved = rows_of(wigle.log_of(journal))
+        assert len(saved) == devices * 2
+        assert {row[6] for row in saved} == {"-50", "-88"}
+        assert {row[11] for row in saved} == {payload}
+        return result["peak"]
+
+    short, long = peak("R"), peak("R" * 300)
+    assert long - short < 1000 * 300, {"short_peak": short, "long_peak": long}
 
 
 def test_a_node_line_heard_late_is_placed_where_and_when_it_was_heard(tmp_path):
@@ -1596,6 +2033,92 @@ def test_a_node_line_heard_late_is_placed_where_and_when_it_was_heard(tmp_path):
     old = rows[("02", "-60")]
     assert (old[3], old[7], old[10]) == (engine._utc(NOW + 4), "25.0000000", str(4.5 + 14 * 4))
     assert rows[("03", "-60")][10] == "54.5"
+
+
+class Moving:
+    """A GPS going north at 20 m/s with a fix a second, read 12 times a second as the screen and the scans do."""
+
+    def __init__(self):
+        self.second = self.reads = 0
+
+    @staticmethod
+    def latitude(second):
+        return 25 + second * 20 / 111320
+
+    def snapshot(self):
+        self.reads += 1
+        return dict(FIX, latitude=self.latitude(self.second), speed=20.0, hdop=0.8, age_seconds=self.reads % 12 / 12,
+                    utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW + self.second)))
+
+
+def test_the_fix_history_holds_one_fix_per_gps_fix_so_a_line_10_s_late_is_placed_where_it_was_heard(tmp_path):
+    gps = Moving()
+    drive = Wardrive({"ble": False}, gps, root=tmp_path, adapters=ADAPTERS, fleet=QuietFleet, clock=lambda: NOW)
+    drive.start()
+    for second in range(30):
+        gps.second = second
+        for _ in range(12):
+            drive._position()
+    assert [int(epoch - NOW) for epoch, _ in drive._fixes] == list(range(30))
+    when, place = drive._placed({"lag": 10.0}, NOW + 29, drive._position()[2])
+    assert (when, place["latitude"], wigle.accuracy_m(place)) == (NOW + 19, gps.latitude(19), 4.0)
+    drive.stop()
+
+
+class Quick(Moving):
+    """The same way north, told ten times a second. A receiver that speaks NMEA names whole seconds only."""
+
+    def __init__(self, whole_seconds):
+        super().__init__()
+        self.whole = whole_seconds
+
+    def snapshot(self):
+        told = datetime.fromtimestamp(NOW + (int(self.second) if self.whole else self.second), timezone.utc)
+        return dict(Moving.snapshot(self), utc=told.isoformat())
+
+
+@pytest.mark.parametrize("whole_seconds, apart, read_at, heard_at, accuracy", [(True, 1.0, 59, 34.0, 4.0),
+                                                                               (False, 0.1, 59.9, 34.9, 4.0)])
+def test_a_gps_that_tells_its_place_ten_times_a_second_leaves_as_many_seconds_of_fixes_as_a_slow_one(
+        tmp_path, whole_seconds, apart, read_at, heard_at, accuracy):
+    gps = Quick(whole_seconds)
+    drive = Wardrive({"ble": False}, gps, root=tmp_path, adapters=ADAPTERS, fleet=QuietFleet, clock=lambda: NOW)
+    drive.start()
+    for tenth in range(600):
+        gps.second = tenth / 10
+        drive._position()
+    epochs = [epoch - NOW for epoch, _ in drive._fixes]
+    assert epochs[-1] - epochs[0] >= engine.FIX_SECONDS - 1 and len(epochs) <= engine.FIX_HISTORY
+    assert {round(later - earlier, 1) for earlier, later in zip(epochs, epochs[1:])} == {apart}
+    when, place = drive._placed({"lag": 25.0}, NOW + read_at, drive._position()[2])
+    assert when == pytest.approx(NOW + read_at - 25) and place["latitude"] == gps.latitude(heard_at)
+    assert wigle.accuracy_m(place) == accuracy
+    drive.stop()
+
+
+def test_fixes_from_another_time_are_dropped_when_the_clock_of_the_gps_steps(tmp_path):
+    gps = Moving()
+    drive = Wardrive({"ble": False}, gps, root=tmp_path, adapters=ADAPTERS, fleet=QuietFleet, clock=lambda: NOW)
+    drive.start()
+    for second in (0, 1, 2, 3600, 3601, 5, 6):
+        gps.second = second
+        drive._position()
+    assert [int(epoch - NOW) for epoch, _ in drive._fixes] == [5, 6]
+    drive.stop()
+
+
+def test_a_late_line_is_placed_while_another_thread_adds_a_fix(tmp_path):
+    drive, clock = closest_and_furthest(tmp_path)
+
+    class Busy(float):
+        """The time of a fix, read just as another thread adds the next fix."""
+
+        def __sub__(self, other):
+            drive._fixes.append((NOW + 40.0, dict(FIX, latitude=26.0)))
+            return float(self) - other
+    drive._fixes.extend((Busy(NOW + second), dict(FIX)) for second in range(engine.FIX_HISTORY))
+    when, place = drive._placed({"lag": 3.0}, NOW + 30.0, dict(FIX))
+    assert (when, place["latitude"]) == (NOW + 27.0, FIX["latitude"])
 
 
 def test_what_a_node_heard_before_the_first_fix_is_left_out_when_it_arrives_after(tmp_path):
@@ -1681,6 +2204,7 @@ def test_a_checkpoint_puts_the_exact_ends_the_rows_and_the_summary_on_disk(tmp_p
     assert [row["MAC"].upper() for row in summary_of(after / log.name)] == [NET["bssid"], other["bssid"]]
     assert summary_of(after / log.name)[0]["StrongestRSSI"] == "-69"
     assert sorted(path.name for path in drive.logs.iterdir()) == ["." + log.name + ".part",
+                                                                  "." + log.name + ".part.owners",
                                                                   log.name.replace(".wigle.csv", ".summary.csv")]
     third = dict(NET, bssid="AA:BB:CC:DD:EE:03", ssid="Abaco")
     hear(drive, clock, -60, net=third)
@@ -1688,7 +2212,8 @@ def test_a_checkpoint_puts_the_exact_ends_the_rows_and_the_summary_on_disk(tmp_p
     drive.stop()
     assert sorted(row[6] for row in rows_of(log)) == ["-60", "-66", "-71", "-80"]
     assert [row["MAC"].upper() for row in summary_of(log)] == [NET["bssid"], other["bssid"], third["bssid"]]
-    assert sorted(path.name for path in drive.logs.iterdir()) == [log.name.replace(".wigle.csv", ".summary.csv"),
+    assert sorted(path.name for path in drive.logs.iterdir()) == [performance.path_for(log).name,
+                                                               log.name.replace(".wigle.csv", ".summary.csv"),
                                                                   log.name]
 
 
@@ -1778,13 +2303,22 @@ def test_a_stop_waits_for_a_save_under_way_and_no_save_starts_once_the_stop_has_
 
 
 def test_a_summary_line_of_a_device_caught_between_two_sightings_is_still_written():
-    from quartermaster.tracker import WIFI, Device, Ends, Tracker
+    from quartermaster.logbook.tracker import WIFI, Device, Ends, Tracker
     tracker, device = Tracker(extremes=True), Device(WIFI, "AA:BB:CC:DD:EE:01", NOW)
     device.ends = Ends()
     row = engine._summary_row(device, tracker)
     assert row[0] == "aa:bb:cc:dd:ee:01" and row[-8:] == [""] * 8
     device.part = Ends()
     assert tracker.log_rows(device) == 0
+
+
+def test_summary_times_are_the_same_with_the_second_cached():
+    import random
+    rnd = random.Random(27)
+    assert [engine._utc(epoch) for epoch in (1795000000, 1795000000.999, 1795000001.5, 0, None)] == [
+        "2026-11-18 11:06:40", "2026-11-18 11:06:40", "2026-11-18 11:06:41", "", ""]
+    for epoch in [rnd.uniform(1704067200, 1893456000) for _ in range(20000)]:
+        assert engine._utc(epoch) == time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(epoch)), epoch
 
 
 def test_a_checkpoint_saves_the_aircraft_and_the_mesh_nodes_too(tmp_path, monkeypatch, noted):
@@ -1801,6 +2335,53 @@ def test_a_checkpoint_saves_the_aircraft_and_the_mesh_nodes_too(tmp_path, monkey
     drive.stop()
 
 
+@pytest.mark.parametrize("side", ["aircraft", "mesh"])
+@pytest.mark.parametrize("number,warning", [(errno.ENOSPC, "full"), (errno.EROFS, "readonly")])
+def test_a_failed_radio_journal_checkpoint_is_visible_and_never_reports_a_saved_drive(
+        tmp_path, monkeypatch, side, number, warning):
+    drive, clock = closest_and_furthest(tmp_path)
+    hear(drive, clock, -70)
+    assert drive.checkpoint()
+    path = wigle.journal_path(drive.log_path)
+    before = path.read_bytes()
+    journal = SkyStub(drive.logs, None)
+    setattr(drive, side, journal)
+
+    def full():
+        raise OSError(number, "journal unavailable")
+
+    monkeypatch.setattr(journal, "checkpoint", full)
+    assert drive.checkpoint(keep=True) is False
+    assert drive.low_battery and drive.state == "running"
+    assert drive.write_fault == warning and ("Cannot write the %s log" % side) in drive.error
+    assert drive.failed and path.read_bytes() == before
+    journal_error = drive.error
+    hear(drive, clock, -60, net=dict(NET, bssid="AA:BB:CC:DD:EE:02"))
+    assert drive.error == journal_error
+    # A log error takes priority, then a successful Wi-Fi write reveals the still-unresolved journal error.
+    with drive._lock:
+        drive._refused(OSError(errno.EIO, "main log unavailable"))
+    assert "main log unavailable" in drive.error
+    hear(drive, clock, -50, net=dict(NET, bssid="AA:BB:CC:DD:EE:03"))
+    drive._flush_extremes()
+    assert drive.error == journal_error
+    monkeypatch.setattr(journal, "checkpoint", lambda: None)
+    assert drive.checkpoint() is True and not drive.error
+    assert drive.failed and drive.write_fault == warning  # Keep the history of lost writes visible.
+    drive.stop()
+    assert any(rows_of(path) for path in drive.log_paths)
+
+
+def test_a_successful_aircraft_only_checkpoint_counts_as_saved_data(tmp_path):
+    drive, _ = closest_and_furthest(tmp_path)
+    drive.aircraft = SkyStub(drive.logs, None)
+    assert drive.log_path is None and drive.checkpoint() is True
+    assert drive.aircraft.calls == ["checkpoint"]
+    drive.aircraft.count = 0
+    assert drive.checkpoint() is False
+    drive.stop()
+
+
 def test_a_summary_saved_early_goes_when_its_part_ends_without_a_row(tmp_path):
     drive, clock = closest_and_furthest(tmp_path, ignore=["Tortuga"])
     hear(drive, clock, -70, net=dict(NET, ssid="Nassau"))
@@ -1813,7 +2394,10 @@ def test_a_summary_saved_early_goes_when_its_part_ends_without_a_row(tmp_path):
 
 
 def everything(folder):
-    return sorted(str(path.relative_to(folder)) for path in folder.rglob("*") if path.is_file())
+    # The independent name cache is not a recording or an artifact owned by this drive.
+    return sorted(str(path.relative_to(folder)) for path in folder.rglob("*") if path.is_file()
+                  and not (path.parent == folder and
+                           (path.name == "wifi-names.json" or path.name.startswith(".wifi-names-"))))
 
 
 @pytest.mark.parametrize("cfg", [{}, {"log_rows": "track"}])
@@ -1853,6 +2437,7 @@ def test_a_wardrive_thrown_away_takes_its_aircraft_mesh_and_alert_files_with_it(
     drive._wifi_sink([dict(NET)], ADAPTERS[0])
     first = drive.watch
     first._write({"alert": 1})
+    assert first.idle(3)
     other = first.log_path.with_name("drive_20250101-000000.jsonl")
     other.write_text("{}\n")
     drive.set_alerts({"drive_alerts": False})
@@ -1860,6 +2445,7 @@ def test_a_wardrive_thrown_away_takes_its_aircraft_mesh_and_alert_files_with_it(
     drive.set_alerts({"drive_alerts": True})
     second = drive.watch
     second._write({"alert": 2})
+    assert second.idle(3)
     assert second is not first and second.log_path != first.log_path
     assert first.log_path.exists() and second.log_path.exists() and SkyStub.made[0].journal.exists()
     drive.discard()
@@ -1874,6 +2460,7 @@ def test_alerts_an_earlier_wardrive_wrote_stay_when_one_begun_in_the_same_second
     shared.parent.mkdir(parents=True)
     shared.write_text('{"alert": "earlier"}\n')
     drive.watch._write({"alert": "this wardrive"})
+    assert drive.watch.idle(3)
     assert shared.read_text().count("\n") == 2
     drive.discard()
     assert shared.read_text() == '{"alert": "earlier"}\n' and not drive.failed

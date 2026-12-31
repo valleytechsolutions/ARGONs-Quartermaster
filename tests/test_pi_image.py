@@ -73,8 +73,9 @@ def test_the_image_script_is_strict_cleans_up_and_keeps_imager_customisation_wor
         assert unit in re.search(r"^units=\(([^)]*)\)", script, re.M).group(1)
     groups = re.search(r"^groups_wanted=\(([^)]*)\)", script, re.M).group(1).split()
     postinst = (ROOT / "packaging" / "postinst").read_text()
-    postinst_groups = re.search(r"for grp in ([^;]*); do", postinst).group(1).split()
-    assert set(postinst_groups) <= set(groups) and "quartermaster-usbreset" not in groups
+    cardputer, pi = (found.split() for found in re.findall(r'^ *wanted="([^"]*)"$', postinst, re.M))
+    assert 'if [ -d /usr/lib/quartermaster/app ]; then\n    wanted="%s"' % " ".join(pi) in postinst
+    assert set(pi) <= set(groups) and "quartermaster-usbreset" not in groups
     for forbidden in ("chpasswd", "passwd -d", "boot/firmware/ssh", "PermitRootLogin", "sudoers", "ssh-keygen -A",
                       "cloud-init clean", "systemctl mask", "cloud-init.disabled"):
         assert forbidden not in script, forbidden
@@ -366,7 +367,7 @@ def test_the_login_notice_is_installed_where_every_login_shows_it():
 def test_pi_reaches_the_logs_through_the_group_and_a_link_in_its_home():
     script = SCRIPT.read_text()
     folders = shell_list(script, "log_folders")
-    assert folders == ["logs", "recon", "aircraft"] and shell_list(BOOT.read_text(), "log_folders") == folders
+    assert folders == ["logs", "recon", "aircraft", "listen"] and shell_list(BOOT.read_text(), "log_folders") == folders
     assert 'install -d -m 750 -o "$service_id" -g "$service_id" "$mnt$data"\n' in script
     assert 'install -d -m 750 -o "$service_id" -g "$service_id" "$mnt$data/$folder"' in script
     assert 'ln -sfn "$data" "$mnt$login_home/quartermaster"' in script
@@ -444,13 +445,13 @@ def test_the_image_check_finds_every_program_the_units_start():
 
 def test_the_image_check_loads_every_screen_and_button_module_the_hat_code_imports():
     imports = set()
-    for node in ast.walk(ast.parse((ROOT / "quartermaster" / "ui" / "argon.py").read_text())):
+    for node in ast.walk(ast.parse((ROOT / "quartermaster" / "ui" / "argon_pod.py").read_text())):
         if isinstance(node, ast.Import):
             imports |= {"import " + alias.name for alias in node.names}
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             imports.add("from %s import %s" % (node.module, ", ".join(alias.name for alias in node.names)))
     outside = {line.replace(" as np", "") for line in imports
-               if line.split()[1].split(".")[0] not in sys.stdlib_module_names}
+               if line.split()[1].split(".")[0] not in sys.stdlib_module_names | {"quartermaster"}}
     assert "import RPi.GPIO" in outside and len(outside) > 1
     check = re.search(r'check "the screen and button modules load as \$service_user" "\$\(in_chroot runuser -u '
                       r'"\$service_user" -- python3 -c \'\n(.*?)\' 2>&1 \| tail -n 1\)" ok\n', SCRIPT.read_text(),
@@ -465,7 +466,7 @@ def test_the_logs_rule_opens_new_logs_to_the_group_and_then_changes_nothing(tmp_
     service = settings((IMAGE / "quartermaster-logs.service").read_text())
     parts = service["ExecStart"][0].lstrip("-").split()
     folders = {part: tmp_path / part.rsplit("/", 1)[1] for part in parts if part.startswith(first_login.DATA + "/")}
-    assert len(folders) == 3
+    assert len(folders) == 4
     for folder in folders.values():
         (folder / "sub").mkdir(parents=True)
         for name in ("a.log", "sub/b.json"):
@@ -556,7 +557,7 @@ def test_a_failed_first_start_test_ends_with_its_failed_checks_and_never_asks_fo
     assert 'printf \'FAIL  %s\\n\' "${failures[@]}"' in script
     halt = re.search(r"^halted\(\) \{ grep -aqE '([^']+)' ", script, re.M).group(1)
     assert "sed -nE '1,/%s/p' \"$console\"" % halt in script
-    assert '[ "$starts" -gt 0 ] && [ "$booted" = no ] && [ -f "$disk" ] && show_card_journal' in script
+    assert '[ "$starts" -gt 0 ] && [ -f "$disk" ] && show_card_journal' in script
     assert not re.search(r"\bsudo (?!-n |-S -p '' )", script.replace("command -v sudo >", ""))
 
 
@@ -604,7 +605,7 @@ def test_the_app_account_has_a_name_no_login_is_given_by_accident():
     assert 'for taken in "$service_user" quartermaster; do' in script
     for label in ('"$service_user uid and group"', '"the name quartermaster is free for a login"',
                   '"the logs rule runs as $service_user"', '"the Wi-Fi scan rule is for $service_user"',
-                  '"the power-off rule is for $service_user"', '"radio helper accepts $service_user"',
+                  '"the power and update rule is for $service_user"', '"radio helper accepts $service_user"',
                   '"systemd accepts the Quartermaster units"'):
         assert "check " + label in script, label
     assert not re.search(r"(useradd|groupadd|getent (passwd|group)|runuser -u|id -\w+|shadow_of) quartermaster\b",
@@ -679,96 +680,6 @@ def test_the_wifi_country_hint_is_installed_next_to_the_password_notice():
                   '"raspi-config sets the Wi-Fi country"'):
         assert "check " + label in script, label
     assert "iw reg get" in COUNTRY_NOTICE.read_text() and "iw reg set" not in COUNTRY_NOTICE.read_text()
-
-
-REPLACE = ROOT / "tools" / "replace_release_assets.sh"
-FAKE_GH = r"""#!/usr/bin/env bash
-set -euo pipefail
-store=$FAKE_RELEASE
-echo "$*" >> "$store/calls"
-case "$1 $2" in
-    "api repos/o/r/releases/tags/pi-v1.2.8") echo 7 ;;
-    "release upload")
-        [ -z "${FAIL_ON:-}" ] || [[ $4 != *"$FAIL_ON"* ]] || exit 1
-        name=$(basename "$4"); id=$(($(cat "$store/next_id") + 1)); echo "$id" > "$store/next_id"
-        cp -L "$4" "$store/assets/$id"; echo "$name" > "$store/assets/$id.name" ;;
-    "api --paginate")
-        python3 -I -c 'import json, pathlib, sys
-d = pathlib.Path(sys.argv[1])
-print(json.dumps([{"id": int(f.stem), "name": f.read_text().strip()} for f in sorted(d.glob("*.name"))]))' \
-            "$store/assets" > "$store/listing"
-        want=$(sed -n 's/.*select(.name == "\(.*\)").*/\1/p' <<< "$5")
-        python3 -I -c 'import json, sys
-print("\n".join(str(a["id"]) for a in json.load(open(sys.argv[1])) if a["name"] == sys.argv[2]))' "$store/listing" "$want" ;;
-    "api -X")
-        id=${4##*/}
-        if [ "$3" = DELETE ]; then rm "$store/assets/$id" "$store/assets/$id.name"
-        else echo "${6#name=}" > "$store/assets/$id.name"; fi ;;
-    *) echo "unexpected gh $*" >&2; exit 3 ;;
-esac
-"""
-
-
-def fake_release(tmp_path, files):
-    store = tmp_path / "release"
-    (store / "assets").mkdir(parents=True)
-    (store / "next_id").write_text("0")
-    for number, (name, body) in enumerate(files.items(), 1):
-        (store / "assets" / str(number)).write_text(body)
-        (store / "assets" / ("%d.name" % number)).write_text(name)
-    (store / "next_id").write_text(str(len(files)))
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "gh").write_text(FAKE_GH)
-    (bin_dir / "gh").chmod(0o755)
-    return store, bin_dir
-
-
-def assets(store):
-    return {f.read_text().strip(): (store / "assets" / f.stem).read_text() for f in (store / "assets").glob("*.name")}
-
-
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
-@pytest.mark.parametrize("fail_on", ["", "quartermaster-imager.json"])
-def test_release_assets_are_only_swapped_after_every_upload_succeeded(tmp_path, fail_on):
-    import os
-    store, bin_dir = fake_release(tmp_path, {"a.img.xz": "old a", "quartermaster-imager.json": "old list",
-                                             "SHA256SUMS": "keep"})
-    new = tmp_path / "new"
-    new.mkdir()
-    (new / "a.img.xz").write_text("new a")
-    (new / "quartermaster-imager.json").write_text("new list")
-    env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), GH_REPO="o/r", FAKE_RELEASE=str(store),
-               FAIL_ON=fail_on)
-    result = subprocess.run(["bash", str(REPLACE), "pi-v1.2.8", str(new / "a.img.xz"),
-                             str(new / "quartermaster-imager.json")], env=env, capture_output=True, text=True)
-    found = assets(store)
-    if fail_on:
-        assert result.returncode != 0
-        assert found["a.img.xz"] == "old a" and found["quartermaster-imager.json"] == "old list"
-    else:
-        assert result.returncode == 0, result.stderr
-        assert found == {"a.img.xz": "new a", "quartermaster-imager.json": "new list", "SHA256SUMS": "keep"}
-        calls = (store / "calls").read_text().splitlines()
-        uploads = [i for i, call in enumerate(calls) if call.startswith("release upload")]
-        deletes = [i for i, call in enumerate(calls) if call.startswith("api -X DELETE")]
-        renames = [i for i, call in enumerate(calls) if call.startswith("api -X PATCH")]
-        assert len(uploads) == 2 and len(deletes) == 2 and len(renames) == 2
-        assert max(uploads) < min(deletes)
-        assert calls[renames[-1]].endswith("name=quartermaster-imager.json --silent")
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -933,15 +844,6 @@ def test_the_release_publishes_only_after_the_image_started_in_an_emulated_pi():
                   "quartermaster-imager.json", imager_os_list.MANIFEST):
         assert asset in text.split("gh release create")[1], asset
     assert "pytest" in text and "pyflakes" in text
-
-
-def test_the_power_rule_only_lets_the_service_user_switch_the_pi_off():
-    rule = (IMAGE / "50-quartermaster-power.rules").read_text()
-    assert re.findall(r'action\.id == "([^"]+)"', rule) == ["org.freedesktop.login1.power-off",
-                                                             "org.freedesktop.login1.power-off-multiple-sessions"]
-    assert re.findall(r'subject\.user == "([^"]+)"', rule) == [SERVICE_USER]
-    assert rule.count("polkit.Result.YES") == 1 and "reboot" not in rule and "isInGroup" not in rule
-    assert '"$here/packaging/image/50-quartermaster-power.rules"' in SCRIPT.read_text()
 
 
 def test_the_overlay_keeps_the_screen_on_ce0_and_puts_touch_on_ce1_with_its_pen_line(tmp_path):

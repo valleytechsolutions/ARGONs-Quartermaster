@@ -4,10 +4,13 @@ import time
 
 import pytest
 
-from quartermaster import config, deepscan, drive_watch, powerguard, wigle
-from quartermaster.engine import Wardrive
-from quartermaster.powerguard import PowerGuard
-from quartermaster.wifi import WifiFleet
+from quartermaster.alerts import drive_watch
+from quartermaster.logbook import wigle
+from quartermaster.modes.engine import Wardrive
+from quartermaster.radio import deepscan
+from quartermaster.radio.wifi import WifiFleet
+from quartermaster.system import config, powerguard
+from quartermaster.system.powerguard import PowerGuard
 from tests.test_core import FIX, NOW
 from tests.test_deepscan import FakeClient
 from tests.test_engine import FakeFleet, FakeGPS
@@ -85,6 +88,15 @@ def test_the_estimate_counts_the_unpowered_hub_the_port_the_sdr_and_the_node(tmp
     assert cards[0][0] == "Too many adapters for USB power" and "Use a powered USB hub" in cards[0][1]
     assert any("Unpowered hub" in title for title, _, _ in cards)
     assert any("own battery" in detail and "wirelessly" in detail for _, detail, _ in cards)
+
+
+def test_the_crowded_hub_card_names_no_chip():
+    node = {"port": "1-1.1", "kind": "node", "ma": 150, "peak": 350, "powered": False}
+    hub = {"port": "1-1", "powered": False, "over": True, "nodes": 1, "ma": 1000, "peak": 1200, "children": ["1-1.1"]}
+    cards = powerguard.load_cards({"devices": [node], "hubs": {"1-1": hub}, "ma": 1000, "peak": 1200, "budget": 1200,
+                                   "over": False})
+    assert ("Node on the crowded hub", "Run the node on its own battery. It works wirelessly.", True) in cards
+    assert not [card for card in cards if "C5" in card[0] + card[1]]
 
 
 def test_a_hub_with_its_own_power_carries_its_devices_and_a_known_bus_powered_one_does_not(tmp_path):
@@ -601,9 +613,21 @@ def test_estimates_come_from_the_chip_table(usb_id, driver, expected):
 
 def test_the_wardrive_screen_tells_once_and_the_hardware_screen_shows_the_budget(tmp_path, drawn):
     from tests.test_ui import hardware_text, make_app, press, screen_text
+
+    def reachable_hardware_text(app):
+        text = hardware_text(app, drawn)
+        # Coordination adds a card; power details must remain reachable using
+        # the actual bounded scroll controls, even below the initial viewport.
+        count = len(app.screen.cards(app))
+        for _ in range(max(0, count - 1)):
+            press(app, "DOWN")
+            text += "\n" + screen_text(app, drawn)
+        assert app.screen.top == count - 1
+        return text
+
     app = make_app(tmp_path)
     app.hw.power = powerguard.usb_load(owner_rig(tmp_path))
-    text = hardware_text(app, drawn)
+    text = reachable_hardware_text(app)
     assert "Too many adapters for USB power" in text and "Unpowered hub: about 1,050 of 900 mA" in text
     app = make_app(tmp_path / "drive")
     press(app, "W")
@@ -621,7 +645,7 @@ def test_the_wardrive_screen_tells_once_and_the_hardware_screen_shows_the_budget
     screen_text(app, drawn)
     screen_text(app, drawn)
     assert toasts == [powerguard.WORDS["eased"], "wlan2 paused: not enough USB power"]
-    text = hardware_text(app, drawn)
+    text = reachable_hardware_text(app)
     assert "Paused to save USB power" in text and "USB power ran short" in text
     assert "USB power ran short: 1 adapter paused" in text and "The Pi reports under-voltage" in text
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=ARGON's Quartermaster update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/lib/quartermaster/argon-update.py
+RuntimeDirectory=argons-quartermaster-update
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+CacheDirectory=argons-quartermaster
+TimeoutStartSec=45min
+Nice=10

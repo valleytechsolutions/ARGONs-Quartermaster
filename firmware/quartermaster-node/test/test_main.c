@@ -235,6 +235,16 @@ static void test_led_and_ident(void)
     CHECK(led("#LED,ws2812,48", &l) == NULL && l.gpio == 48);
     CHECK(led("#LED,gpio,27", &l) != NULL);
     CHECK(led("#LED,gpio,49", &l) != NULL);
+    proto_led_pins(0);
+    CHECK(led("#LED,none", &l) == NULL && l.kind == LED_NONE);
+    for (unsigned pin = 0; pin < 64; pin++) {
+        char command[32];
+        CHECK(!proto_led_pin_ok(pin));
+        snprintf(command, sizeof(command), "#LED,gpio,%u", pin);
+        CHECK(led(command, &l) != NULL);
+        snprintf(command, sizeof(command), "#LED,ws2812,%u", pin);
+        CHECK(led(command, &l) != NULL);
+    }
     proto_led_pins(0x1f8007ffULL);
 
     proto_cmd_t c;
@@ -1198,7 +1208,15 @@ static void test_enow_records(void)
     enow_wifi_line(out, sizeof(out), 1, 0, &r);
     CHECK(strstr(out, ",37,6135,6,") != NULL);
     t = "A4:2B:B0:11:22:36,Odd,[NEW],1,-50,W";
-    CHECK(enow_record(t, strlen(t), &r) == ENOW_REC_WIFI && r.wifi.auth == 0 && r.wifi.pairwise == 12);
+    CHECK(enow_record(t, strlen(t), &r) == ENOW_REC_WIFI && r.wifi.auth == 17 && r.wifi.pairwise == 12);
+    t = "A4:2B:B0:11:22:36,Owe,[UNDEFINED],1,-50,W";
+    CHECK(enow_record(t, strlen(t), &r) == ENOW_REC_WIFI && r.wifi.auth == 17 && r.wifi.pairwise == 12);
+    t = "A4:2B:B0:11:22:36,Owe,UNKNOWN,1,-50,W";
+    CHECK(enow_record(t, strlen(t), &r) == ENOW_REC_WIFI && r.wifi.auth == 17 && r.wifi.pairwise == 12);
+    t = "A4:2B:B0:11:22:36,Free,OPEN,1,-50,W";
+    CHECK(enow_record(t, strlen(t), &r) == ENOW_REC_WIFI && r.wifi.auth == 0 && r.wifi.pairwise == 0);
+    t = "A4:2B:B0:11:22:36,Free,[OPEN],1,-50,W";
+    CHECK(enow_record(t, strlen(t), &r) == ENOW_REC_WIFI && r.wifi.auth == 0 && r.wifi.pairwise == 0);
     t = "A4:2B:B0:11:22:37,Ssid,with,comma,[OPEN],1,-50,W";
     CHECK(enow_record(t, strlen(t), &r) < 0);
 

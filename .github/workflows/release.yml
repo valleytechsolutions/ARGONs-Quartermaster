@@ -33,7 +33,7 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y device-tree-compiler
-          python -m pip install pillow numpy pyserial pyyaml pytest pyflakes
+          python -m pip install pillow numpy pyserial pyyaml pytest pyflakes cryptography pyte
       - name: Read the version
         id: version
         run: |
@@ -49,6 +49,8 @@ jobs:
         run: python -m pyflakes quartermaster tests tools
       - name: Tests
         run: python -m pytest -q tests
+      - name: Language packs
+        run: python tools/language_catalog.py
       - name: Build the package
         run: python tools/build_deb.py --out build/deb
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -161,6 +163,7 @@ jobs:
           test -f "$image" && test -f "argons-quartermaster_${VERSION}_all.deb"
           sha256sum --check --strict "$image.sha256"
           sha256sum "argons-quartermaster_${VERSION}_all.deb" "$image" > SHA256SUMS
+          sha256sum "argons-quartermaster_${VERSION}_all.deb" > "argons-quartermaster_${VERSION}_all.deb.sha256"
       - name: Write the Raspberry Pi Imager files
         run: |
           python3 tools/imager_os_list.py --repo "$GITHUB_REPOSITORY" --tag "v$VERSION" build/release/*.json \
@@ -187,5 +190,6 @@ jobs:
           image=$(python3 ../../tools/imager_os_list.py --image-name "$VERSION").img.xz
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "ARGON's Quartermaster $VERSION" \
             --notes-file ../notes.md --latest \
-            "$image" "$image.sha256" "argons-quartermaster_${VERSION}_all.deb" SHA256SUMS \
+            "$image" "$image.sha256" "argons-quartermaster_${VERSION}_all.deb" \
+            "argons-quartermaster_${VERSION}_all.deb.sha256" SHA256SUMS \
             quartermaster-imager.json argons-quartermaster.rpi-imager-manifest

@@ -1,413 +1,385 @@
+import importlib.util
 import json
-import re
-import sys
-from types import SimpleNamespace
-from unittest.mock import Mock
+from pathlib import Path
 
-from PIL import Image
 import pytest
 
-from quartermaster import config, updates_check
-from quartermaster.ui import argon, gfx, screens
-from quartermaster.ui.argon import Buttons, Touch, Touchscreen
-from quartermaster.ui.keys import EV_KEY
+from quartermaster.online import updates_check
+from quartermaster.system import argon_update, config
+from quartermaster.ui import gfx, recon_screens, screens
+from quartermaster.ui.argon import ArgonUI
+from quartermaster.ui.argon_pod import (DEFAULT_TOUCH, HEIGHT, TARGETS, WIDTH, ButtonKey, Buttons, Touch,
+                                        Touchscreen, fit, load_touch, save_touch)
+from quartermaster.ui.keys import Key
 from tests.fakes import Display
-from tests.test_ui import make_app, press, screen_text
+from tests.test_ui import make_app, press
 
-
-pytestmark = pytest.mark.skipif(gfx.H != argon.HEIGHT, reason="runs with QUARTERMASTER_DISPLAY=argon-pod, see "
-                                                         "test_argon_layout.py")
-
-
-def raw_for(x, y, matrix=argon.DEFAULT_TOUCH):
-    a, b, c, d, e, f = matrix
-    det = a * e - b * d
-    return (e * (x - c) - b * (y - f)) / det, (a * (y - f) - d * (x - c)) / det
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
 def app(monkeypatch, tmp_path):
-    monkeypatch.setattr(Display, "profile", argon.PROFILE, raising=False)
-    monkeypatch.setattr(Display, "width", argon.WIDTH, raising=False)
-    monkeypatch.setattr(Display, "height", argon.HEIGHT, raising=False)
-    return make_app(tmp_path)
+    monkeypatch.setattr(Display, "profile", "argon-pod", raising=False)
+    monkeypatch.setattr(Display, "width", WIDTH, raising=False)
+    monkeypatch.setattr(Display, "height", HEIGHT, raising=False)
+    made = make_app(tmp_path)
+    yield made
+    made.shutdown()
 
 
-def tap(app, x, y, held=False, repeat=False):
-    app.square.handle(Touch("TAP", raw_for(x, y), held=held, repeat=repeat), app)
-    app.step(0)
-    return app.compose()
+def raw_for(x, y, matrix=DEFAULT_TOUCH):
+    a, b, c, d, e, f = matrix
+    det = a * e - b * d
+    x0, y0 = x - c, y - f
+    return (e * x0 - b * y0) / det, (a * y0 - d * x0) / det
 
 
-def test_every_frame_is_the_native_320_by_240_screen(app):
-    assert isinstance(app.square, argon.ArgonUI)
-    assert app.compose().size == (320, 240)
-    for _, label, _ in screens.Home.TILES:
-        if label == "Wardrive":
-            continue
-        app.open(label)
-        assert app.compose().size == (320, 240)
-    app.busy("Starting wardrive…")
-    assert app.display.last.size == (320, 240)
+def tap(app, x, y, held=False, start=None):
+    app.compose()
+    app.square.handle(Touch("TAP", raw_for(x, y), held=held,
+                            start=None if start is None else raw_for(*start)), app)
+    app.dirty = True
 
 
-def test_tapping_an_icon_opens_it_and_the_status_line_names_the_chosen_one(app, drawn):
-    for index, (x, y, w, h) in enumerate(app.square.tiles()):
-        assert app.square.tile_at(x + w // 2, y + h // 2) == index
-    text = screen_text(app, drawn)
-    assert "WARDRIVE · " in text
-    x, y, w, h = app.square.tiles()[5]
-    tap(app, x + w // 2, y + h // 2)
+def drawn(app, monkeypatch):
+    found, put = [], gfx.Canvas.put
+
+    def record(canvas, xy, text, f, fill=gfx.TEXT, anchor="la", *, direction=None):
+        if canvas.image.size == (WIDTH, HEIGHT):
+            found.append((text,) + canvas.ink(xy, text, f, anchor, direction=direction))
+        return put(canvas, xy, text, f, fill, anchor, direction=direction)
+    with monkeypatch.context() as patch:
+        patch.setattr(gfx.Canvas, "put", record)
+        image = app.compose()
+    assert image.size == (WIDTH, HEIGHT)
+    overflow = [entry for entry in found if entry[1] < -1 or entry[2] > WIDTH + 1]
+    assert not overflow, overflow
+    return " ".join(text for text, *_ in found)
+
+
+def tile(app, label):
+    index = [name for _, name, _ in app.screen.TILES].index(label)
+    return 6 + 39 + 78 * (index % 4), 85 + 100 * (index // 4)
+
+
+def test_the_pod_gets_its_own_touch_layout_on_the_full_screen(app, monkeypatch):
+    assert isinstance(app.square, ArgonUI) and app.argon
+    words = drawn(app, monkeypatch)
+    for label in ("Wardrive", "Recon", "Logs", "Radio", "Hardware", "Settings", "Stats", "Node"):
+        assert label in words
+    for hint in ("Hold K3", "K2", "OK ·", "select ·"):
+        assert hint not in words
+
+
+def test_tapping_a_tile_opens_it_and_the_back_arrow_returns(app):
+    tap(app, *tile(app, "Settings"))
     assert isinstance(app.screen, screens.Settings)
-
-
-def test_the_menu_shows_only_icons(app, drawn):
-    text = screen_text(app, drawn)
-    for _, label, _ in screens.Home.TILES:
-        assert label not in text.split("\n")
-
-
-def test_a_finger_held_on_the_menu_opens_its_more_list_without_opening_an_icon(app):
-    x, y, w, h = app.square.tiles()[0]
-    tap(app, x + w // 2, y + h // 2, held=True)
-    tap(app, x + w // 2, y + h // 2, held=True, repeat=True)
-    assert app.square.mode == "actions" and isinstance(app.screen, screens.Home)
-    assert [label for label, _ in app.square.actions][-2:] == ["Calibrate touch", "Shut down"]
-    assert not app.wardriving
-
-
-def test_outer_buttons_move_through_the_icons_and_ok_opens(app):
-    press(app, "ARGON_NEXT", "ARGON_NEXT")
-    assert app.screen.index == 2
-    press(app, "ARGON_PREV", "ARGON_PREV", "ARGON_PREV")
-    assert app.screen.index == len(screens.Home.TILES) - 1
-    press(app, "ARGON_OK")
-    assert isinstance(app.screen, screens.About)
-
-
-def test_back_never_quits_from_the_menu(app):
-    press(app, "ARGON_BACK", "ESC", "Q", "BACKSPACE")
-    assert isinstance(app.screen, screens.Home) and app.running
-
-
-def test_in_a_list_the_outer_buttons_move_up_and_down_and_back_returns(app):
-    app.open("Settings")
-    start = app.screen.index
-    press(app, "ARGON_NEXT")
-    assert app.screen.index > start
-    press(app, "ARGON_PREV")
-    assert app.screen.index == start
-    press(app, "ARGON_BACK")
+    tap(app, 12, 16)
     assert isinstance(app.screen, screens.Home)
+    tap(app, *tile(app, "Logs"))
+    assert app.screen.title.upper() == "LOGS"
 
 
-def test_held_back_or_a_double_press_goes_to_the_menu_from_deep_inside(app):
-    app.open("Settings")
-    press(app, "ARGON_OK")
-    assert isinstance(app.screen, screens.Picker)
-    press(app, "ARGON_HOME")
-    assert isinstance(app.screen, screens.Home) and len(app.stack) == 1
-
-
-
-
-
-
-
-
-def test_there_are_no_touch_pads_and_a_held_finger_opens_more_anywhere(app, drawn):
-    app.open("Settings")
-    start = app.screen.index
-    for x in (30, 96, 160, 224, 288):
-        tap(app, x, 200)
-    assert isinstance(app.screen, screens.Settings) and app.square.mode == ""
-    assert app.screen.index == start
-    text = screen_text(app, drawn)
-    assert "K3\nChange\nK2\nBack" in text
-    app.open("Logs")
+def test_swipes_scroll_lists_and_a_held_finger_opens_more(app):
+    tap(app, *tile(app, "Settings"))
+    first = app.screen.index
+    tap(app, 160, 60, start=(160, 200))
+    app.compose()
+    assert app.screen.index > first
+    app.home()
     tap(app, 160, 120, held=True)
-    tap(app, 160, 120, held=True, repeat=True)
-    assert app.square.mode == "actions" and isinstance(app.screen, screens.Logs)
-
-
-def test_every_screen_uses_the_full_height(app):
-    app.open("Settings")
-    assert type(app.screen).VISIBLE > 7
-    frame = app.compose()
-    assert frame.size == (320, 240)
-    rows = [y for y in range(gfx.STATUS_H, 240 - gfx.FOOTER_H) if any(
-        sum(frame.getpixel((x, y))) > 300 for x in range(10, 200, 4))]
-    assert max(rows) > 185
-
-
-def test_tapping_the_chosen_line_opens_it(app):
-    app.open("Settings")
-    app.compose()
-    top, bottom = app.square.content
-    tap(app, 100, (top + bottom) // 2)
-    assert isinstance(app.screen, screens.Picker)
-
-
-def test_more_lists_the_keys_of_a_screen_and_runs_one(app):
-    press(app, "ARGON_OK")
-    assert app.wardriving
-    filtered = app.screen.filter
-    tap(app, 160, 100, held=True)
-    assert app.square.mode == "actions"
-    assert app.square.actions[0][0].startswith("Filter: ")
-    press(app, "ARGON_OK")
-    assert app.square.mode == "" and app.screen.filter != filtered
-    press(app, "ARGON_MORE")
-    assert app.square.mode == "actions"
-    press(app, "ARGON_BACK")
-    assert app.square.mode == "" and app.wardriving
-
-
-def test_tapping_a_choice_of_a_question_picks_it_then_a_second_tap_confirms(app):
-    press(app, "ARGON_OK", "ARGON_OK")
-    assert isinstance(app.screen, screens.Confirm)
-    assert app.screen.choice == 1
-    labels = app.screen.labels
-    x0, _, x1, y1 = app.screen.box()
-    width = (x1 - x0 - 24 - 6 * (len(labels) - 1)) // len(labels)
-    cancel = x0 + 12 + width // 2
-    tap(app, cancel, y1 - 16)
-    assert isinstance(app.screen, screens.Confirm) and app.screen.choice == 0
-    tap(app, cancel, y1 - 16)
-    assert not isinstance(app.screen, screens.Confirm) and app.wardriving
-
-
-def test_shut_down_asks_first_then_quits_for_the_power_off(app):
-    press(app, "ARGON_MORE")
     labels = [label for label, _ in app.square.actions]
-    assert labels[-2:] == ["Calibrate touch", "Shut down"]
-    app.square.index = len(labels) - 1
-    press(app, "ARGON_OK")
-    assert isinstance(app.screen, screens.Confirm) and app.screen.title == "Shut down the Pi?"
-    press(app, "ARGON_NEXT", "ARGON_OK")
-    assert not app.running and app.power_off
+    assert app.square.mode == "actions"
+    assert {"Settings", "Calibrate touch", "Shut down or restart"} <= set(labels)
 
 
-def test_the_on_screen_keyboard_types_erases_and_saves(app):
-    saved = []
-    app.push(screens.TextInput("Name", saved.append))
-    app.compose()
-    rows = argon.LAYERS["abc"]
-
-    def key_at(char):
-        for r, row in enumerate(rows):
-            if char in row:
-                c = row.index(char)
-                return c * argon.KEY_W + argon.KEY_W // 2, argon.KEYS_TOP + r * argon.KEY_H + argon.KEY_H // 2
-        raise KeyError(char)
-    for char in "qmx":
-        tap(app, *key_at(char))
-    tap(app, *key_at("\b"))
-    tap(app, *key_at("\x0e"))
-    assert app.square.layer == "ABC"
-    tap(app, *key_at("a"))
-    assert app.square.layer == "abc"
-    assert app.screen.value == "qmA"
-    press(app, "ARGON_NEXT", "ARGON_OK")
-    assert app.screen.value == "qmAs"
-    tap(app, *key_at("\n"))
-    assert saved == ["qmAs"]
+def test_the_buttons_move_open_and_go_back(app):
+    press(app, "DOWN")
+    assert app.screen.index == 1
+    press(app, "UP", "ENTER")
+    assert app.wardriving or app.screen.title.upper() == "WARDRIVE"
+    app.stop_wardrive()
+    app.home()
+    press(app, "DOWN", "ENTER")
+    assert isinstance(app.screen, recon_screens.Recon)
+    press(app, "ESC")
+    assert isinstance(app.screen, screens.Home)
+    press(app, "ESC")
+    assert isinstance(app.screen, screens.Confirm) and "Restart" in app.screen.labels
 
 
-def test_calibration_learns_the_panel_and_keeps_it(app, tmp_path):
-    turned = (0.05, -0.08, 300.0, 0.09, 0.0, -20.0)
-    app.square.calibrate()
-    for x, y in argon.TARGETS:
-        app.square.handle(Touch("TAP", raw_for(x, y, turned)), app)
-    assert app.square.mode == ""
-    assert all(abs(a - b) < 1e-6 for a, b in zip(app.square.matrix, turned))
-    stored = json.loads((tmp_path / "touch.json").read_text())["matrix"]
-    assert argon.load_touch(tmp_path / "touch.json") == tuple(stored)
-    assert app.square.point(raw_for(100, 50, turned)) == (100, 50)
+def test_a_question_takes_a_tap_or_the_up_and_down_buttons(app):
+    app.ask_quit()
+    question = app.screen
+    first = question.choice
+    app.square.handle(ButtonKey("DOWN"), app)
+    assert question.choice == (first + 1) % len(question.labels)
 
 
-def test_calibration_refuses_taps_that_do_not_line_up(app):
-    app.square.calibrate()
-    for raw in ((100, 100), (3000, 200), (100, 3500), (3500, 3600)):
-        app.square.handle(Touch("TAP", raw), app)
-    assert app.square.mode == "calibrate" and app.square.calibration == []
-    press(app, "ARGON_BACK")
-    assert app.square.mode == "" and app.square.matrix == argon.DEFAULT_TOUCH
+def test_the_pod_section_of_settings_is_only_on_the_pod(app, monkeypatch, tmp_path):
+    tap(app, *tile(app, "Settings"))
+    keys = [item[0] for item in app.screen.items]
+    for key in config.ARGON_ACTIONS + ("screen_flip", "screen_swap_colours"):
+        assert key in keys
+    for key in ("pi_hat", "hg_status", "top_usb", "top_port", "top_board", "gps_power", "scout_status"):
+        assert key not in keys
+    assert config.ARGON_SECTION not in [item[1] for item in screens.Settings(diy=True).items]
 
 
-def test_a_flipped_screen_turns_touch_and_buttons_round(app):
-    app.change("screen_flip", True)
-    app.compose()
-    assert app.square.point(raw_for(10, 20)) == (309, 219)
-    buttons = Buttons()
-    buttons.flipped = True
-    assert [buttons.role(pin) for pin in argon.BUTTONS] == ["next", "ok", "back", "prev"]
+def test_the_screen_colors_setting_changes_the_panel_at_once(app):
+    seen = []
+    app.display.configure = lambda flipped, swap: seen.append((flipped, swap))
+    app.cfg["screen_swap_colours"] = True
+    app.square.apply_screen()
+    assert seen[-1] == (False, True)
 
 
-def test_settings_offer_the_screen_choices_and_hide_tones_on_the_pod(app):
-    app.open("Settings")
-    keys = [key for key, *_ in app.screen.items]
-    assert {"screen_flip", "screen_swap_colours", "touch_calibrate"} <= set(keys)
-    assert not {"drive_alert_tones", "drive_alert_volume", "recon_sound", "lora", "gps_power"} & set(keys)
-    assert {"screen_flip", "touch_calibrate"}.isdisjoint(key for key, *_ in screens.Settings(diy=True).items)
-    assert {"screen_flip", "touch_calibrate"}.isdisjoint(key for key, *_ in screens.Settings().items)
+def test_calibration_fits_four_taps_and_is_kept(app, tmp_path):
+    app.square.setting("touch_calibrate", app)
+    assert app.square.calibrating
+    for x, y in TARGETS:
+        app.square.handle(Touch("TAP", raw_for(x + 3, y - 2)), app)
+    assert not app.square.calibrating
+    assert load_touch(tmp_path / "touch.json") != DEFAULT_TOUCH
+    assert app.square.point(raw_for(163, 118)) == (160, 120)
 
 
-def test_the_screen_settings_are_saved(tmp_path):
-    cfg = config.load(tmp_path / "config.json")
-    assert cfg["screen_flip"] is False and cfg["screen_swap_colours"] is False
-    cfg.update(screen_flip=True, screen_swap_colours=True)
-    config.save(cfg, tmp_path / "config.json")
-    again = config.load(tmp_path / "config.json")
-    assert again["screen_flip"] is True and again["screen_swap_colours"] is True
+def test_calibration_matrix_round_trips(tmp_path):
+    spots = [(32, 32), (288, 32), (288, 208), (32, 208)]
+    matrix = fit([raw_for(x, y) for x, y in spots], spots)
+    save_touch(tmp_path / "touch.json", matrix)
+    assert load_touch(tmp_path / "touch.json") == pytest.approx(matrix)
+    (tmp_path / "bad.json").write_text("{}")
+    assert load_touch(tmp_path / "bad.json") == DEFAULT_TOUCH
 
 
-def test_screens_name_the_pods_controls(app, drawn):
+def test_the_keyboard_types_with_taps_and_buttons(app, monkeypatch):
     app.open("Keys")
-    press(app, "ARGON_NEXT")
-    assert "Hold K3 and choose Test" in screen_text(app, drawn)
-    app.open("About")
-    text = screen_text(app, drawn)
-    assert "ARGON's Quartermaster" in text and "K2\nBack\nHold K3\nMore" in text
+    press(app, "DOWN", "ENTER")
+    assert isinstance(app.screen, screens.TextInput)
+    words = drawn(app, monkeypatch)
+    assert "q" in words and "OK" in words
+    app.square.handle(ButtonKey("ENTER"), app)
+    assert app.screen.value.endswith("1")
 
 
-def test_buttons_tap_hold_repeat_and_press_twice():
-    b = Buttons()
-    k1, k2, k3, k4 = argon.BUTTONS
-    assert b.edge(k1, True, 0.0) == ["ARGON_PREV"]
-    assert b.timers(0.3) == []
-    assert [k.repeat for k in b.timers(0.46)] == [True]
-    assert b.edge(k1, False, 0.5) == []
-    assert b.edge(k3, True, 1.0) == []
-    assert b.edge(k3, False, 1.2) == ["ARGON_OK"]
-    b.edge(k3, True, 2.0)
-    assert b.timers(2.61) == ["ARGON_MORE"]
-    assert b.edge(k3, False, 2.8) == []
-    assert b.edge(k2, True, 3.0) == ["ARGON_BACK"]
-    b.edge(k2, False, 3.1)
-    assert b.edge(k2, True, 3.3) == ["ARGON_HOME"]
-    b.edge(k2, False, 3.4)
-    assert b.edge(k2, True, 5.0) == ["ARGON_BACK"]
-    assert b.timers(5.71) == ["ARGON_HOME"]
-    assert b.edge(k4, True, 6.0) == ["ARGON_NEXT"]
+def test_a_usb_keyboard_still_types_into_a_text_box(app):
+    app.open("Keys")
+    press(app, "DOWN", "ENTER")
+    app.screen.insert("x")
+    assert app.screen.value.endswith("x")
 
 
-def test_the_touch_panel_reports_a_tap_at_the_middle_reading_and_a_hold():
-    t = Touchscreen(path="/nonexistent")
-    feed = []
-    feed += t.feed(EV_KEY, argon.BTN_TOUCH, 1, 0.0)
-    for i, (x, y) in enumerate([(4000, 10), (1200, 2100), (1210, 2090), (1190, 2110), (1205, 2100), (1200, 2105),
-                                (10, 4000)]):
-        feed += t.feed(argon.EV_ABS, argon.ABS_X, x, 0.01 * i)
-        feed += t.feed(argon.EV_ABS, argon.ABS_Y, y, 0.01 * i)
-        feed += t.feed(argon.EV_SYN, 0, 0, 0.01 * i)
-    feed += t.feed(EV_KEY, argon.BTN_TOUCH, 0, 0.2)
-    assert len(feed) == 1 and not feed[0].held
-    assert abs(feed[0].raw[0] - 1200) <= 10 and abs(feed[0].raw[1] - 2100) <= 10
-    t.feed(EV_KEY, argon.BTN_TOUCH, 1, 1.0)
-    t.feed(argon.EV_SYN, 0, 0, 1.01)
-    held = t.timers(1.61)
-    assert len(held) == 1 and held[0].held and not held[0].repeat
-    assert t.timers(1.77)[0].repeat
-    assert t.feed(EV_KEY, argon.BTN_TOUCH, 0, 1.8) == []
+def test_every_pod_screen_draws_within_the_screen(app, monkeypatch):
+    for name in ("Wardrive", "Recon", "Logs", "Radio", "Hardware", "Settings", "Stats", "Node", "Keys"):
+        app.open(name)
+        drawn(app, monkeypatch)
+        if app.wardriving:
+            app.stop_wardrive()
+        app.home()
+    app.push(screens.About())
+    assert "ARGON's Quartermaster" in drawn(app, monkeypatch)
+    app.home()
+    app.square.setting("touch_calibrate", app)
+    drawn(app, monkeypatch)
 
 
-def test_the_touchscreen_is_found_by_its_driver_name(tmp_path):
-    listing = tmp_path / "devices"
-    listing.write_text("I: Bus=0003\nN: Name=\"Logitech USB Keyboard\"\nH: Handlers=sysrq kbd event0\n\n"
-                       "I: Bus=001c\nN: Name=\"ADS7846 Touchscreen\"\nH: Handlers=mouse0 event3\n")
-    assert argon.find_touchscreen(listing) == "/dev/input/event3"
+def test_updates_show_an_install_button_only_when_a_newer_release_is_out(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(argon_update, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(app, "update_state", lambda: ("github", "1.5.20 is ready to install."))
+    app.push(screens.Updates())
+    words = drawn(app, monkeypatch)
+    assert "Install update" in words
+    started = []
+    monkeypatch.setattr(argon_update, "start", lambda: started.append(1) or True)
+    app.square.ask_install()
+    assert isinstance(app.screen, screens.Confirm)
+    app.screen.callback()
+    assert started == [1]
+    monkeypatch.setattr(app, "update_state", lambda: ("latest", "You have the latest version (1.5.16)."))
+    app.home()
+    app.push(screens.Updates())
+    assert "Check again" in drawn(app, monkeypatch)
 
 
-@pytest.fixture
-def panel(monkeypatch):
-    gpio, bus = Mock(), Mock()
-    gpio.LOW, gpio.HIGH, gpio.OUT, gpio.BCM = 0, 1, "out", "bcm"
+def test_no_update_starts_during_a_scan(app, monkeypatch):
+    started = []
+    monkeypatch.setattr(argon_update, "start", lambda: started.append(1) or True)
+    app.start_wardrive()
+    app.square.ask_install()
+    assert not isinstance(app.screen, screens.Confirm) and not started
+    app.stop_wardrive()
+
+
+def test_the_update_status_file_is_read_safely(tmp_path):
+    path = tmp_path / "status.json"
+    assert argon_update.status(path) is None
+    path.write_text("not json")
+    assert argon_update.status(path) is None
+    path.write_text(json.dumps({"state": "downloading", "words": "Downloading", "progress": 0.5, "at": 100}))
+    assert argon_update.status(path, clock=lambda: 200)["progress"] == 0.5
+    assert argon_update.status(path, clock=lambda: 100 + 46 * 60)["state"] == "failed"
+    assert argon_update.busy(path) is False
+
+
+def test_starting_an_update_asks_systemd_for_the_one_unit():
+    calls = []
+
+    class Done:
+        returncode = 0
+    assert argon_update.start(run=lambda args, **kw: calls.append(args) or Done())
+    assert calls == [["systemctl", "start", "--no-block", "argons-quartermaster-update.service"]]
+
+
+def release(tag, assets, **extra):
+    return dict(tag_name=tag, draft=False, prerelease=False, assets=assets, **extra)
+
+
+def deb(version, digest="sha256:" + "a" * 64):
+    return {"name": "argons-quartermaster_%s_all.deb" % version, "digest": digest,
+            "browser_download_url": "https://github.com/x/%s.deb" % version}
+
+
+def test_the_app_looks_for_releases_of_this_project_only():
+    assert "ARGONs-Quartermaster" in updates_check.ARGON_RELEASES
+    releases = [release("v1.5.20", [deb("1.5.20")]), release("v1.5.30", [], ), dict(release("v1.5.40", [deb("1.5.40")]), prerelease=True), release("pi-v1.5.50", [deb("1.5.50")])]
+    assert updates_check.argon_version(releases) == "1.5.20"
+    body = json.dumps(releases).encode()
+    state, version, text = updates_check.check_argon("1.5.16", opener=lambda url, current: body)
+    assert (state, version) == (updates_check.GITHUB, "1.5.20") and "1.5.20" in text
+    assert updates_check.check_argon("1.5.20", opener=lambda url, current: body)[0] == updates_check.LATEST
+
+
+def helper():
+    spec = importlib.util.spec_from_file_location("argon_update_helper", ROOT / "packaging" / "argon-update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_updater_picks_the_newest_published_package_with_its_checksum():
+    up = helper()
+    sums = {"name": "argons-quartermaster_1.5.20_all.deb.sha256", "browser_download_url": "https://github.com/s"}
+    releases = [release("v1.5.18", [deb("1.5.18")]), release("v1.5.20", [deb("1.5.20"), sums]),
+                {"tag_name": "v1.6.0", "draft": True, "assets": [deb("1.6.0")]}]
+    version, asset, found = up.newest(releases)
+    assert version == "1.5.20" and found == sums
+    assert up.expected_sha256(asset, None) == "a" * 64
+    assert up.newest([]) is None and up.newest({"message": "rate limited"}) is None
+
+
+def test_the_updater_downloads_only_from_github():
+    up = helper()
+    up.checked_url("https://objects.githubusercontent.com/x")
+    for bad in ("http://github.com/x", "https://evil.example/x", "https://github.com.evil.example/x", "file:///x"):
+        with pytest.raises(ValueError):
+            up.checked_url(bad)
+
+
+def test_the_updater_refuses_a_download_that_does_not_match(monkeypatch, tmp_path):
+    up = helper()
+    said = []
+    monkeypatch.setattr(up, "say", lambda state, words, version="", progress=None: said.append(state))
+    monkeypatch.setattr(up, "CACHE", tmp_path)
+    monkeypatch.setattr(up, "installed", lambda: "1.5.16")
+    releases = json.dumps([release("v1.5.20", [deb("1.5.20")])]).encode()
+
+    def fetch(url, accept=None, largest=None, into=None, progress=None):
+        if into is None:
+            return releases
+        into.write(b"not the package")
+        return "b" * 64
+    monkeypatch.setattr(up, "fetch", fetch)
+    ran = []
+    monkeypatch.setattr(up.subprocess, "run", lambda *a, **k: ran.append(a))
+    up.run()
+    assert said[-1] == "failed" and not ran
+    monkeypatch.setattr(up, "installed", lambda: "1.5.20")
+    up.run()
+    assert said[-1] == "latest"
+
+
+def test_button_roles_and_the_upside_down_pod():
+    buttons = Buttons()
+    assert [buttons.role(pin) for pin in (16, 20, 21, 26)] == ["up", "back", "ok", "down"]
+    buttons.flipped = True
+    assert [buttons.role(pin) for pin in (16, 26)] == ["down", "up"]
+
+
+def touch(screen, points, start=0.0, step=0.05):
+    from quartermaster.ui.argon_pod import ABS_X, ABS_Y, BTN_TOUCH, EV_ABS, EV_KEY, EV_SYN
+    keys, now = screen.feed(EV_KEY, BTN_TOUCH, 1, start), start
+    for x, y in points:
+        now += step
+        screen.feed(EV_ABS, ABS_X, x, now)
+        screen.feed(EV_ABS, ABS_Y, y, now)
+        keys += screen.feed(EV_SYN, 0, 0, now)
+        keys += screen.timers(now)
+    return keys + screen.feed(EV_KEY, BTN_TOUCH, 0, now), now
+
+
+def test_a_drag_is_a_swipe_and_never_a_hold():
+    screen = Touchscreen(path="/nonexistent")
+    keys, _ = touch(screen, [(1000 + i * 150, 2000) for i in range(20)])
+    assert [key.held for key in keys] == [False]
+    assert keys[0].raw[0] - keys[0].start[0] > 1500
+
+
+def test_a_still_finger_is_a_tap_or_a_hold():
+    screen = Touchscreen(path="/nonexistent")
+    keys, _ = touch(screen, [(1500, 1500)] * 6)
+    assert len(keys) == 1 and not keys[0].held and keys[0].raw == (1500, 1500)
+    keys, _ = touch(screen, [(1500, 1500)] * 20)
+    assert keys[0].held and len([k for k in keys if not k.held]) == 0
+
+
+def test_holding_k3_opens_more_and_holding_k2_goes_home():
+    from quartermaster.ui.argon_pod import BACK_HOLD, OK_HOLD
+    buttons = Buttons()
+    assert buttons.edge(21, True, 0.0) == []
+    assert [k.name for k in buttons.timers(OK_HOLD + 0.01)] == ["TAB"]
+    assert buttons.edge(21, False, 1.0) == []
+    buttons.edge(20, True, 2.0)
+    assert [k.name for k in buttons.timers(2.0 + BACK_HOLD + 0.01)] == ["HAT_HOME"]
+    buttons.edge(21, True, 5.0)
+    assert [k.name for k in buttons.edge(21, False, 5.1)] == ["ENTER"]
+    assert all(isinstance(k, ButtonKey) for k in buttons.edge(16, True, 6.0))
+
+
+def test_terminal_draws_and_takes_keys(app, monkeypatch):
+    pyte = pytest.importorskip("pyte")
+    from quartermaster.ui import argon_terminal
+    terminal = argon_terminal.Terminal()
     sent = []
-    bus.writebytes.side_effect = lambda data: sent.append(("cmd", bytes(data)))
-    bus.writebytes2.side_effect = lambda data: sent.append(("data", bytes(data)))
-    monkeypatch.setitem(sys.modules, "RPi", SimpleNamespace(GPIO=gpio))
-    monkeypatch.setitem(sys.modules, "RPi.GPIO", gpio)
-    monkeypatch.setitem(sys.modules, "spidev", SimpleNamespace(SpiDev=lambda: bus))
-    monkeypatch.setattr(argon.time, "sleep", lambda s: None)
-    return gpio, bus, sent
+    terminal.screen = pyte.Screen(argon_terminal.COLS, terminal.rows())
+    terminal.stream = pyte.ByteStream(terminal.screen)
+    terminal.process = object()
+    monkeypatch.setattr(terminal, "send", sent.append)
+    monkeypatch.setattr(terminal, "close", lambda app=None: setattr(terminal, "process", None))
+    app.push(terminal)
+    terminal.stream.feed(b"pi@quartermaster:~ $ ")
+    assert app.compose().size == (WIDTH, HEIGHT)
+    app.square.handle(Key("x", "x"), app)
+    assert sent[-1] == b"x"
+    terminal.typed("Ctrl")
+    terminal.typed("c")
+    assert sent[-1] == b"\x03"
+    app.square.handle(ButtonKey("ESC"), app)
+    assert not isinstance(app.screen, argon_terminal.Terminal)
 
 
-def test_the_screen_starts_like_argons_overlay_and_sends_only_changed_rows(panel):
-    gpio, bus, sent = panel
-    display = argon.ArgonDisplay()
-    bus.open.assert_called_once_with(0, 0)
-    assert bus.max_speed_hz == argon.SPI_HZ
-    commands = [data[0] for kind, data in sent if kind == "cmd"]
-    assert commands[:2] == [0xEF, 0xCF] and commands[-2:] == [0x11, 0x29]
-    madctl = sent[[i for i, (k, d) in enumerate(sent) if d == b"\x36"][0] + 1]
-    assert madctl == ("data", bytes([argon.MADCTL_MV | argon.MADCTL_BGR]))
-    gpio.setup.assert_any_call(argon.DC, "out", initial=0)
-    del sent[:]
-    frame = Image.new("RGB", (320, 240), (245, 179, 1))
-    display.show(frame)
-    pixels = [d for k, d in sent if k == "data"][-1]
-    assert len(pixels) == 320 * 240 * 2 and pixels[:2] == bytes([0xF5, 0x80])
-    del sent[:]
-    display.show(frame)
-    assert sent == []
-    frame.putpixel((5, 100), (0, 0, 0))
-    frame.putpixel((5, 102), (0, 0, 0))
-    display.show(frame)
-    assert ("data", bytes([0, 100, 0, 102])) in sent
-    assert len([d for k, d in sent if k == "data"][-1]) == 320 * 3 * 2
-    with pytest.raises(ValueError):
-        display.show(Image.new("RGB", (240, 320)))
-    display.close()
-    gpio.output.assert_called_with(argon.LIGHT, 0)
+def test_the_terminal_logs_in_as_the_pis_user():
+    import pwd
+    from quartermaster.ui import argon_terminal
+    entries = [pwd.struct_passwd(e) for e in (("root", "x", 0, 0, "", "/root", "/bin/bash"),
+                                              ("_quartermaster", "x", 59999, 59999, "", "/", "/usr/sbin/nologin"),
+                                              ("pi", "x", 1000, 1000, "", "/home/pi", "/bin/bash"))]
+    assert argon_terminal.login_user(entries) == "pi"
+    assert argon_terminal.login_user(entries[:2]) is None
 
 
-def test_flipping_the_screen_and_swapping_colours_change_only_the_scan_order(panel):
-    _, _, sent = panel
-    display = argon.ArgonDisplay()
-    del sent[:]
-    display.configure(True, True)
-    assert sent == [("cmd", b"\x36"), ("data", bytes([argon.MADCTL_MV | argon.MADCTL_MY | argon.MADCTL_MX]))]
-    del sent[:]
-    display.configure(True, True)
-    assert sent == []
-
-
-def test_updates_come_from_the_argon_releases_only():
-    releases = [
-        {"tag_name": "v1.4.0", "assets": [{"name": "argons-quartermaster_1.4.0_all.deb"}]},
-        {"tag_name": "v1.5.0", "prerelease": True, "assets": [{"name": "argons-quartermaster_1.5.0_all.deb"}]},
-        {"tag_name": "pi-v2.0.0", "assets": [{"name": "quartermaster-pi_2.0.0_all.deb"}]},
-    ]
-    urls = []
-
-    def opener(url, current):
-        urls.append(url)
-        return json.dumps(releases).encode()
-    state, version, _ = updates_check.check_argon("1.3.0", opener)
-    assert (state, version) == (updates_check.GITHUB, "1.4.0")
-    assert urls == [updates_check.ARGON_RELEASES] and "ARGONs-Quartermaster" in urls[0]
-    assert updates_check.check_argon("1.4.0", opener)[0] == updates_check.LATEST
-
-
-ARGON_LACKS = re.compile(r"[Pp]ress K\d|K\d (?:back|actions|list)\b|[Jj]oystick|Waveshare|\bHAT\b|Pan details|DIY|"
-                         r"[Cc]ardputer|CARDPUTER|[Aa]pp ?[Ss]tore|\b[Pp]ress [A-Z0-9]\b|\bSPACE\b|\b[Pp]ads?\b")
-
-
-def test_no_screen_of_the_pictures_names_another_device_or_a_key_the_pod_does_not_have(tmp_path, drawn):
-    from tools import render_argon, render_screens
-    render_argon.shots(tmp_path / "pictures")
-    root = tmp_path / "tour"
-    render_screens.old_logs(root)
-    app = render_screens.build(root, render_argon.Pod())
-
-    def look(name):
-        app.compose()
-        if app.square.mode == "":
-            drawn.extend(label for label, _ in app.square.options(app))
-    render_screens.tour(app, root, look)
-    app.shutdown()
-    assert len(drawn) > 1000
-    text = " ".join(drawn)
-    wrong = [text[max(0, found.start() - 30):found.end() + 30] for found in ARGON_LACKS.finditer(text)]
-    assert not wrong, wrong
+def test_the_package_ships_the_pod_files():
+    from tools import build_deb
+    assert build_deb.PACKAGE == "argons-quartermaster"
+    assert "--display argon-pod" in (ROOT / "tools" / "build_deb.py").read_text()
+    assert "python3-pyte" in build_deb.DEPENDS

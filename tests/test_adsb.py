@@ -3,6 +3,7 @@ import errno
 import gzip
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -10,10 +11,12 @@ import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from quartermaster import adsb, hardware
+from quartermaster.aircraft import adsb
+from quartermaster.system import hardware
 from tests.fakes import FIX, FakeReadsb, FakeRtlAdsb, Gps, frames_for, plane, sky_json
 from tests.test_core import NOW
 
@@ -334,7 +337,7 @@ def test_a_journal_every_30_seconds_lets_a_crash_lose_nothing_and_the_next_start
     assert len(summary) == 5 and ",26.000000,-77.000000," in summary[2]
 
 
-def test_a_journal_whose_file_exists_or_that_is_broken_is_only_removed(tmp_path, noted):
+def test_a_journal_whose_file_exists_or_that_is_broken_is_preserved(tmp_path, noted):
     logs = tmp_path / "logs"
     logs.mkdir()
     done = logs / "quartermaster_20261118-110640.aircraft.json.gz"
@@ -344,7 +347,9 @@ def test_a_journal_whose_file_exists_or_that_is_broken_is_only_removed(tmp_path,
     broken.write_text('{"name": ')
     (logs / ".quartermaster_20261118-130000.aircraft.json.gz.tmp").write_bytes(b"half")
     assert adsb.recover(logs) == []
-    assert sorted(p.name for p in logs.iterdir()) == [done.name] and done.read_bytes() == b"kept"
+    assert sorted(p.name for p in logs.iterdir()) == [".recovery", done.name] and done.read_bytes() == b"kept"
+    kept = list((logs / ".recovery").iterdir())
+    assert len(kept) == 3 and {p.read_bytes() for p in kept}.issuperset({b'half', b'{"name": '})
 
 
 def test_a_journal_save_cut_short_by_a_power_cut_leaves_nothing_once_recovered(tmp_path, monkeypatch):
@@ -536,7 +541,7 @@ def test_a_wardrive_started_before_the_clock_was_set_is_named_after_its_first_ai
 
 
 def test_aircraft_heard_while_the_system_clock_is_days_off_are_moved_to_the_gps_time(tmp_path):
-    from quartermaster.engine import gps_epoch
+    from quartermaster.logbook.gnss import gps_epoch
     behind = 5 * 86400
     clock = Clock(NOW - behind)
     gps = Gps(dict(FIX, valid=False))
@@ -698,7 +703,7 @@ def test_between_wardrives_a_readsb_that_runs_or_another_program_on_the_stick_is
 QUARTERMASTER = r"""
 import sys, time
 from pathlib import Path
-from quartermaster import adsb
+from quartermaster.aircraft import adsb
 from tests.fakes import FIX, Gps
 script, base, mode, name = sys.argv[1:]
 base = Path(base)
@@ -759,6 +764,15 @@ def wait_gone(*pids, seconds=5):
     return all(gone(pid) for pid in pids)
 
 
+def clear(*pids):
+    for pid in pids:
+        if not gone(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 @pytest.mark.parametrize("name", ["rtl_adsb", "readsb"])
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_quartermaster_closing_without_a_stop_ends_the_decoder_and_all_it_started(tmp_path, name):
@@ -767,9 +781,7 @@ def test_quartermaster_closing_without_a_stop_ends_the_decoder_and_all_it_starte
         assert app.wait(15) == 0
         assert wait_gone(pid, child)
     finally:
-        for left in (pid, child):
-            if not gone(left):
-                os.kill(left, signal.SIGKILL)
+        clear(pid, child)
 
 
 @pytest.mark.parametrize("name", ["rtl_adsb", "readsb"])
@@ -783,9 +795,7 @@ def test_quartermaster_killed_outright_still_ends_the_decoder(tmp_path, name):
         assert wait_gone(pid)
     finally:
         app.kill()
-        for left in (pid, child):
-            if not gone(left):
-                os.kill(left, signal.SIGKILL)
+        clear(pid, child)
 
 
 class Mono:
@@ -958,6 +968,23 @@ def test_a_stick_pulled_out_during_a_wardrive_says_so(rtl):
     assert rx.state == adsb.NO_DONGLE
 
 
+def test_a_stick_pulled_out_is_stopped_even_when_rtl_adsb_hangs_and_listens_again_at_once_when_it_is_back(rtl):
+    rx = rtl()
+    rx._tick()
+    process = rx.rtl.processes[0]
+    hear(rx, plane("a1b2c3", *NEAR))
+    rx._tick()
+    plugged = rx.dongles
+    rx.dongles = lambda: []
+    rx._tick()
+    assert signal.SIGTERM in process.signals and rx.proc is None and rx.state == adsb.NO_DONGLE and rx.count == 1
+    rx._tick()
+    assert len(rx.rtl.started) == 1 and rx.state == adsb.NO_DONGLE
+    rx.dongles = plugged
+    rx._tick()
+    assert len(rx.rtl.started) == 2 and rx.state == adsb.RUNNING
+
+
 def test_rtl_adsb_that_ends_mid_wardrive_is_started_again_after_a_while_and_keeps_what_was_heard(rtl, later):
     rx = rtl()
     rx._tick()
@@ -999,6 +1026,16 @@ def test_rtl_adsb_is_stopped_with_the_wardrive_and_when_quartermaster_exits(rtl,
     monkeypatch.setattr(os, "killpg", other.rtl.kill)
     adsb.end_all()
     assert process.signals == [signal.SIGTERM] and process not in adsb._children
+
+
+def test_stop_saves_the_final_rtl_batch_before_the_next_tick(rtl):
+    rx = rtl()
+    rx._tick()
+    hear(rx, plane("a1b2c3", *NEAR))
+    assert rx.count == 0
+    rx.stop()
+    assert rx.decoder is None and rx.count == 1
+    assert adsb.load(rx.finish())["aircraft"][0]["hex"] == "a1b2c3"
 
 
 def test_a_readsb_that_already_runs_comes_first_and_readsb_of_our_own_only_without_rtl_adsb(rtl, tmp_path):
@@ -1055,8 +1092,8 @@ def piped(pieces, gap=0.0):
 
 
 def test_a_flood_of_lines_is_dropped_past_the_limit_each_second():
-    from quartermaster import modes
-    decoder, seconds = modes.Decoder(), iter([0.0, 0.5, 1.2, 1.3, 2.5])
+    from quartermaster.aircraft import mode_s
+    decoder, seconds = mode_s.Decoder(), iter([0.0, 0.5, 1.2, 1.3, 2.5])
     line = b"*8d4840d6202cc371c32ce0576098;\r\n"
     chunks = [line * 150, line * 30, line * 150, line * 2, b"*" + b"8d" * 60]
     sizes = iter([len(chunk) for chunk in chunks] + [1])
@@ -1068,13 +1105,35 @@ def test_a_flood_of_lines_is_dropped_past_the_limit_each_second():
     assert decoder.frames == 200 and decoder.dropped == 50 + 30 + 50 + 2 + 1
 
 
-def test_rtl_adsb_writing_each_frame_in_pieces_wakes_the_reader_once_per_pause_not_once_per_piece():
-    from quartermaster import modes
+@pytest.mark.parametrize("gap", [0.0002, 0.005], ids=["rapid-pieces", "delayed-pieces"])
+def test_rtl_adsb_writing_each_frame_in_pieces_wakes_the_reader_once_per_pause_not_once_per_piece(monkeypatch, gap):
+    from quartermaster.aircraft import mode_s
     frames = frames_for(plane("a1b2c3", *NEAR)) * 6
     pieces = [piece for frame in frames for piece in [frame[:1]] + [frame[i:i + 2] for i in range(1, len(frame) - 3, 2)]
               + [frame[-3:]]]
     assert len(pieces) >= 14 * len(frames)
-    reads = []
+    reads, pauses, sent, now = [], [], [], [0.]
+    reader, writer = os.pipe()
+    # The real pipe still coalesces separate writes, but its producer follows
+    # virtual time: sub-millisecond sleeps otherwise depend on host scheduling.
+    # Nonblocking reads make a missing pause fail rather than hang this test.
+    os.set_blocking(reader, False)
+
+    def release():
+        nonlocal writer
+        while len(sent) < len(pieces) and len(sent) * gap <= now[0]:
+            piece = pieces[len(sent)]
+            assert os.write(writer, piece) == len(piece)
+            sent.append(piece)
+        if len(sent) == len(pieces) and writer is not None:
+            os.close(writer)
+            writer = None
+
+    def pause(seconds):
+        assert seconds == adsb.READ_PAUSE
+        pauses.append(seconds)
+        now[0] += seconds
+        release()
 
     def read(fd, size):
         reads.append(size)
@@ -1088,22 +1147,31 @@ def test_rtl_adsb_writing_each_frame_in_pieces_wakes_the_reader_once_per_pause_n
 
         def __exit__(self, *exc):
             return False
-    stream, thread = piped(pieces, gap=0.0002)
-    decoder = modes.Decoder()
-    started = time.monotonic()
-    with stream:
-        adsb.listen(stream, decoder, Lock(), read=read)
-    took = time.monotonic() - started
-    thread.join()
-    assert decoder.frames == len(frames) and decoder.dropped == 0 and len(decoder.aircraft(time.monotonic())) == 1
-    assert max(len(reads), Lock.taken) <= took / adsb.READ_PAUSE + 2 < len(frames)
+    decoder = mode_s.Decoder()
+    monkeypatch.setattr(adsb, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=pause))
+    try:
+        with os.fdopen(reader, "rb") as stream:
+            release()
+            adsb.listen(stream, decoder, Lock(), read=read)
+    finally:
+        if writer is not None:
+            os.close(writer)
+    assert decoder.frames == len(frames) and decoder.dropped == 0 and len(decoder.aircraft(now[0])) == 1
+    assert sent == pieces and reads == [65536] * (len(pauses) + 1)
+    assert Lock.taken == len(pauses)
+    # Derive the bound from the producer's schedule, not the observed sleeps:
+    # its last piece arrives after this many pauses, followed by one EOF read.
+    scheduled = math.ceil((len(pieces) - 1) * gap / adsb.READ_PAUSE)
+    assert len(reads) <= scheduled + 2 < len(pieces)
+    if gap == 0.0002:
+        assert scheduled + 2 < len(frames)
 
 
 def test_rtl_adsb_frames_are_read_and_decoded_cheaply():
-    from quartermaster import modes
+    from quartermaster.aircraft import mode_s
     noise = [b"*5d4840d6abcdef;\r\n", b"*a0001838ca3e51f0a8000047a36a;\r\n"]
     lines = frames_for(plane("a1b2c3", *NEAR)) * 300 + noise * 300
-    decoder = modes.Decoder()
+    decoder = mode_s.Decoder()
     decoder.receiver = NEAR
     start = time.perf_counter()
     for index, line in enumerate(lines):

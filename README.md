@@ -1,19 +1,18 @@
 # ARGON's Quartermaster
 
-Quartermaster, the Wi-Fi and Bluetooth wardriver, made for the **Argon POD 2.8" display module** on a Raspberry Pi Zero 2 W. The menu is all icons: tap one to open it, or use the four buttons on the POD. You get the full Quartermaster: wardriving with GPS, WiGLE logs and uploads, Drive Alerts, Recon, extra Wi-Fi adapters, nodes and aircraft.
+Quartermaster, the GPS wardriver for Wi-Fi, Bluetooth, aircraft and LoRa mesh, made for the **Argon POD 2.8" touchscreen** on a Raspberry Pi Zero 2 W. It is the same app as the latest Quartermaster for the DIY Raspberry Pi builds, with a screen made for touch: big tiles, no on-screen controls, and the four POD buttons for when you would rather press than tap.
 
-<img src="docs/screens/pod.png" width="440" alt="The ARGON's Quartermaster menu on the Argon POD: eight icons in two rows, with the four buttons K1 Left, K2 Back, K3 OK and K4 Right above the screen">
+<img src="docs/screens/pod.png" width="440" alt="ARGON's Quartermaster Home on the Argon POD: eight tiles in two rows, with the four buttons K1 Up, K2 Back, K3 OK and K4 Down above the screen">
 
 This is its own app with its own SD card image. It is separate from Quartermaster for the M5Stack CardputerZero and from the DIY Waveshare version, and it never changes either of them, the CardputerZero AppStore or their updates.
 
 - [What you need](#what-you-need)
 - [Put it on an SD card](#put-it-on-an-sd-card)
-- [Controls](#controls)
+- [Touch and buttons](#touch-and-buttons)
 - [Screens](#screens)
-- [Settings for the POD](#settings-for-the-pod)
-- [Log in and copy your logs](#log-in-and-copy-your-logs)
 - [Updating](#updating)
-- [Not yet checked on a real POD](#not-yet-checked-on-a-real-pod)
+- [Terminal](#terminal)
+- [Log in and copy your logs](#log-in-and-copy-your-logs)
 - [Credits and license](#credits-and-license)
 
 The [user guide](docs/guide.md) has every screen and setting in more detail.
@@ -24,11 +23,11 @@ The [user guide](docs/guide.md) has every screen and setting in more detail.
 | --- | --- |
 | Pi | A Raspberry Pi Zero 2 W (or 2 WH) fitted in the Argon POD. |
 | Screen | The Argon POD 2.8" display module: a 320×240 touchscreen with four buttons, K1 to K4. |
-| Hub (optional) | The POD USB hub module, to plug in a GPS, extra Wi-Fi adapters, nodes or an RTL-SDR stick. |
+| Hub (optional) | The POD USB hub module, to plug in a GPS, extra Wi-Fi adapters, nodes, a LoRa stick, an RTL-SDR stick or a keyboard. |
 | GPS | A USB GPS that sends standard NMEA data. Nothing is logged until the GPS has a fix. |
 | Card | A microSD card of 8 GB or more. |
 
-The POD has no buzzer, so alerts show on the screen without a sound. A USB sound card or speaker works if you want the tones.
+The POD has no speaker, so alerts show on the screen without a sound. A USB sound card or speaker works if you want the tones.
 
 ## Put it on an SD card
 
@@ -46,34 +45,28 @@ You do not need to type any commands.
    - **Wi-Fi**: your home network, if you want to log in to the Pi from your computer. The Zero 2 W only joins 2.4 GHz networks.
 
    A username and password on the **User** page replace the default login (`pi`, password `pi`). SSH is already on. Do not use **Skip customisation**, because it throws away everything you entered.
-7. Write the card, put it in the Pi and switch the POD on. The first start takes a few minutes and the Pi may restart once. Then the menu appears.
+7. Write the card, put it in the Pi and switch the POD on. The first start takes a few minutes and the Pi may restart once. Then Home appears.
 
 **Prefer a file?** The [latest release](https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/latest) has the image itself, `argons-quartermaster-<version>-argon-pod.img.xz`. Write it with **Use custom** in Imager or with balenaEtcher, without unpacking it. A card written this way starts with the default login and no Wi-Fi network.
 
 **Already set up the POD with Argon's own script?** Use a fresh card. This image sets up the screen, touch and buttons itself and turns Argon's `argonpodd` service off, so the two never fight over the buttons.
 
-## Controls
+## Touch and buttons
 
-The four buttons sit in a row. From left to right:
+**Touch.** Tap a tile, a line or a button to open it. **‹** at the top left goes back. **⋯** at the top right opens **More**, everything else the screen can do, such as **Filter**, **Alerts**, **Upload now** or **Delete**; holding a finger on the screen opens it too. Swipe up or down to scroll and left or right to change pages. Tap an alert to hide it. The touchscreen is resistive: a fingernail or a stylus works best.
 
-| Button | What it does |
-| --- | --- |
-| **K1** (far left) | Move left on the menu, or up in a list. Hold it to keep moving. |
-| **K2** | **Back**. Press it twice quickly, or hold it, to jump straight to the menu. |
-| **K3** | **OK**: open, choose or confirm. Hold it for **More**, the list of everything else the screen can do. |
-| **K4** (far right) | Move right on the menu, or down in a list. Hold it to keep moving. |
+**Buttons.** From left to right:
 
-The line along the bottom of each screen says what **K3** and **K2** do there, and **Hold K3 More** shows when the screen has more to offer, such as **Filter**, **Alerts**, **Upload now** or **Delete**.
+| Button | Press | Hold |
+| --- | --- | --- |
+| **K1** | Up, or the previous tile | Keeps moving |
+| **K2** | Back | Straight to Home |
+| **K3** | OK: open, choose or confirm | **More** |
+| **K4** | Down, or the next tile | Keeps moving |
 
-**Touch.** Tap an icon on the menu to open it. On other screens, tap a line to choose it and tap it again to open it, and tap an alert to hide it. In a question such as "Stop the wardrive?", tap an answer to pick it and tap it again to confirm. Hold a finger anywhere on the screen for **More**. There are no buttons drawn on the screen: the whole screen is for Quartermaster.
+**Typing.** A text box, such as a WiGLE key, opens a keyboard that fills the screen.
 
-**On the menu**, **More** has **Start wardrive**, **Calibrate touch** and **Shut down**.
-
-**Typing.** A text box, such as a WiGLE key, opens a keyboard that fills the screen. **ABC** switches to capitals, then **#+=** to symbols, **⌫** deletes and **OK** saves. The buttons work there too: K1 and K4 move, K3 types the key, K2 cancels.
-
-**A USB keyboard** plugged into the hub works as well, with the same keys as on the CardputerZero.
-
-The touchscreen is resistive: a fingernail or a stylus works best.
+**USB.** Everything that works with Quartermaster on the DIY Pi builds works on the hub, and can be plugged in at any time: Wi-Fi adapters (the Realtek, MediaTek and Atheros firmware is installed), USB GPS receivers, ESP32 and Biscuit nodes, LoRa sticks, RTL-SDR sticks, sound cards and keyboards.
 
 ## Screens
 
@@ -81,58 +74,44 @@ Quartermaster drew these pictures itself with sample data, at twice the size of 
 
 | | |
 | --- | --- |
-| <img src="docs/screens/menu.png" width="320" alt="The menu"><br>**The menu.** Tap an icon. The top line names the chosen one, here how many radios will scan. | <img src="docs/screens/wardrive.png" width="320" alt="A wardrive"><br>**Wardrive.** Live counts, the bands in use and the strongest networks and devices. |
-| <img src="docs/screens/more.png" width="320" alt="The More list"><br>**More.** Everything else a screen can do, here the filter and the alert controls. | <img src="docs/screens/stop.png" width="320" alt="Stop the wardrive?"><br>**Stop.** OK on the wardrive asks first. The log is saved and uploaded to your sites. |
-| <img src="docs/screens/alert.png" width="320" alt="A Drive Alert"><br>**Drive Alerts.** A Flock camera nearby. Tap the alert to hide it. | <img src="docs/screens/recon.png" width="320" alt="Recon"><br>**Recon.** Surveillance gear around you, sorted by threat. |
-| <img src="docs/screens/hardware.png" width="320" alt="Hardware"><br>**Hardware.** GPS, Wi-Fi, Bluetooth, nodes and the RTL-SDR, all found by themselves. | <img src="docs/screens/logs.png" width="320" alt="Logs"><br>**Logs.** Saved drives, ready to upload again or delete. |
-| <img src="docs/screens/keys.png" width="320" alt="Keys"><br>**Keys.** WiGLE and the other upload sites. | <img src="docs/screens/keyboard.png" width="320" alt="The keyboard"><br>**Typing a key** on the full-screen keyboard. Keys show as dots. |
-| <img src="docs/screens/settings-screen.png" width="320" alt="Settings"><br>**Settings**, with the POD's own screen settings. | <img src="docs/screens/calibrate.png" width="320" alt="Calibrate touch"><br>**Calibrate touch.** Tap the centre of four crosses. |
+| <img src="docs/screens/menu.png" width="320" alt="Home"><br>**Home.** Tap a tile. A word under a tile shows only when there is something to know. | <img src="docs/screens/wardrive.png" width="320" alt="A wardrive"><br>**Wardrive.** Live counts of what was found. |
+| <img src="docs/screens/more.png" width="320" alt="More"><br>**More.** Everything else a screen can do. | <img src="docs/screens/stop.png" width="320" alt="Stop the wardrive?"><br>**Stop.** The log is saved and uploaded to your sites. |
+| <img src="docs/screens/recon.png" width="320" alt="Recon"><br>**Recon.** Surveillance gear around you, sorted by threat. | <img src="docs/screens/hardware.png" width="320" alt="Hardware"><br>**Hardware.** Everything plugged in, found by itself. |
+| <img src="docs/screens/logs.png" width="320" alt="Logs"><br>**Logs.** Saved drives, their reports and uploads. | <img src="docs/screens/keyboard.png" width="320" alt="The keyboard"><br>**Typing a key** on the full-screen keyboard. |
+| <img src="docs/screens/settings-pod.png" width="320" alt="Settings"><br>**Settings**, with the POD's own section. | <img src="docs/screens/updates.png" width="320" alt="Updates"><br>**Updates**, installed from inside the app. |
 
-## Settings for the POD
+## Updating
 
-Open **Settings** and go to **SCREEN**:
+Open **Settings > Check for updates**. When a newer version is out, tap **Install update** and confirm. The POD downloads it from this project's [releases](https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases), checks that the file is exactly the one published, installs it and restarts by itself. Your settings, keys and logs stay. Nothing is downloaded unless you ask.
 
-- **Screen way up**: choose **Upside down** if the POD is held the other way up. The picture, the touch and the buttons all turn round, so K1 stays your left button.
-- **Screen colours**: choose **Swap red and blue** only if the gold shows as blue on your screen.
-- **Calibrate touch**: tap the centre of four crosses so that taps land where you touch. It is saved for the next start. **Back** cancels and keeps the old one.
+**Coming from 1.3.0 or 1.3.1?** Those versions cannot install updates themselves, so this one time, either flash the newest image (copy your logs first, because flashing erases the card) or, logged in to the Pi, install the package from the release:
+
+```sh
+wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/latest/download/SHA256SUMS
+wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/download/v1.5.16/argons-quartermaster_1.5.16_all.deb
+sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./argons-quartermaster_1.5.16_all.deb && sudo reboot
+```
+
+After that, every update installs from the app.
+
+## Terminal
+
+**Settings > Terminal** opens a Linux terminal on the POD, with an on-screen keyboard that has Esc, Tab, Ctrl and the arrow keys. It asks for the Pi user's password. A USB keyboard works too. **K2** or **‹** closes it.
 
 ## Log in and copy your logs
 
 You log in over your network with SSH. On Windows, PuTTY works: connect to `quartermaster.local`, port 22. The default login is `pi` with password `pi`.
 
-**Change the password right away**: log in, type `passwd` and follow the prompts. The Pi reminds you at each login until you do.
+**Change the password right away**: log in (or open **Settings > Terminal**), type `passwd` and follow the prompts.
 
-Your drives are in `~/quartermaster/logs`, Recon and Drive Alert logs in `~/quartermaster/recon` and aircraft captures in `~/quartermaster/aircraft`. The easiest way to get them onto your phone or computer is the setup page: open **Keys**, choose **Set up from a phone or PC** and tap a log on the page. On a Windows PC, [WinSCP](https://winscp.net/) with the same name and login copies whole folders. Most people never need this, because Quartermaster uploads to WiGLE and your other sites by itself once you add your keys under **Keys**.
+Your drives are in `~/quartermaster/logs`, Recon and Drive Alert logs in `~/quartermaster/recon`, aircraft captures in `~/quartermaster/aircraft` and recordings in `~/quartermaster/listen`. The easiest way to get them onto your phone or computer is the setup page: open **Settings > Keys**, choose **Set up from a phone or PC** and tap a log on the page. Most people never need this, because Quartermaster uploads to WiGLE and your other sites by itself once you add your keys.
 
-**Shutting down.** On the menu, hold **K3** (or hold your finger on the screen), choose **Shut down** and confirm. Wait a few seconds for the screen to go dark, then unplug the power.
+**Shutting down.** Choose **Shut down or restart** in **More** on Home, or in **Settings**, and confirm. Wait for the screen to go dark, then unplug the power.
 
-## Updating
-
-In **Settings**, **Check for updates** asks GitHub whether a newer version is out. Nothing updates by itself. To update, flash the newest image (copy your logs first, because flashing erases the card). Or, logged in to the Pi, install the new package from the release:
-
-```sh
-wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/latest/download/SHA256SUMS
-wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/download/v1.3.1/argons-quartermaster_1.3.1_all.deb
-sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./argons-quartermaster_1.3.1_all.deb && sudo reboot
-```
-
-Put the new version number in place of `1.3.1`.
-
-## Not yet checked on a real POD
-
-Everything was built from the Argon POD's own screen and touch set-up and tested in software and in an emulated Pi, but not yet on a real POD. If any of these is off on yours, the fix is in **Settings**:
-
-| What | If it is wrong |
-| --- | --- |
-| The picture is the right way round | **Screen way up** |
-| Gold shows as gold | **Screen colours** |
-| Taps land where you touch | **Calibrate touch** |
-| K1 is the far-left button | **Screen way up** also swaps the button order |
-
-Please report anything else in [Issues](https://github.com/valleytechsolutions/ARGONs-Quartermaster/issues).
+If the picture, the colors or the touch are off on your POD, the fixes are in **Settings > ARGON POD**: **Screen way up**, **Screen colors** and **Calibrate touch**. Please report anything else in [Issues](https://github.com/valleytechsolutions/ARGONs-Quartermaster/issues).
 
 ## Credits and license
 
-ARGON's Quartermaster is by Valleytech Custom Solutions (Your Pal Kal), built on Quartermaster for the CardputerZero and the DIY Raspberry Pi version. Deep scan's deauth, 5 GHz and evil-twin logic comes from SquachWatch-CYD by Talking Sasquach (GPL-3.0). The Flock probe tiers and signature come from flock-you by colonelpanichacks (MIT), with community research by @NitekryDPaul and DeFlockJoplin. The Argon POD and its name belong to Argon Forty. This project is not made by Argon Forty.
+ARGON's Quartermaster is by Valleytech Custom Solutions (Your Pal Kal), built on Quartermaster for the CardputerZero and the DIY Raspberry Pi version. Deep scan's deauth, 5 GHz and evil-twin logic comes from SquachWatch-CYD by Talking Sasquach (GPL-3.0). The Flock probe tiers and signature come from flock-you by colonelpanichacks (MIT), with community research by @NitekryDPaul and DeFlockJoplin. Adult device data comes from the buttplug.io device list (BSD-3-Clause). The Argon POD and its name belong to Argon Forty. This project is not made by Argon Forty.
 
 License: [GPL-3.0](LICENSE). See the [changelog](CHANGELOG.md) for what changed in each version.

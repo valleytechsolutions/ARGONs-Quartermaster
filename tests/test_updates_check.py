@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import urllib.error
 
-from quartermaster import updates_check
-from quartermaster.updates_check import GITHUB, LATEST, OFFLINE, RELEASES, REGISTRY, STORE, UNKNOWN, check
+from quartermaster.online import updates_check
+from quartermaster.online.updates_check import GITHUB, LATEST, OFFLINE, REGISTRY, RELEASES, STORE, UNKNOWN, check
 
 
 class Web:
@@ -96,6 +98,21 @@ def test_versions_compare_in_debian_order():
     assert updates_check.version_key("v1.0.4") == (0, (1, 0, 4), (0,))
 
 
+def test_an_installed_preview_can_upgrade_to_stable_but_is_never_offered_as_an_update():
+    preview = "1.5.5~rc1"
+    prior = registry(dict(OURS, version="1.5.4"))
+    assert check(preview, Web(store=prior, github={"tag_name": "v1.5.4"}))[:2] == (LATEST, preview)
+    assert check(preview, Web(store=prior, github={"tag_name": "v1.5.5"}))[:2] == (GITHUB, "1.5.5")
+    stable = registry(dict(OURS, version="1.5.5"))
+    assert check(preview, Web(store=stable))[:2] == (STORE, "1.5.5")
+    assert updates_check.newer("1.5.5-1", "1.5.5~rc12")
+    assert not updates_check.newer("1.5.5", "1.5.5~rc")
+    assert not updates_check.newer("1.5.4-2", preview)
+    assert not updates_check.newer("1.5.5~rc2", preview)
+    assert check("1.5.4", Web(store=registry(dict(OURS, version=preview)),
+                              github={"tag_name": "v" + preview}))[0] == UNKNOWN
+
+
 def test_the_request_names_quartermaster_and_nothing_else(monkeypatch):
     seen = []
 
@@ -113,7 +130,8 @@ def test_the_request_names_quartermaster_and_nothing_else(monkeypatch):
     def urlopen(request, timeout):
         seen.append((request.full_url, dict(request.header_items()), timeout, request.data))
         return Answer()
-    monkeypatch.setattr(updates_check.urllib.request, "urlopen", urlopen)
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     assert updates_check.fetch(RELEASES, "1.1.0") == b"{}"
     assert seen == [(RELEASES, {"User-agent": "Quartermaster/1.1.0", "Accept": "application/json"}, 6.0, None),
                     updates_check.LARGEST + 1]
@@ -123,3 +141,20 @@ def test_the_store_is_called_by_one_name_everywhere():
     root = Path(__file__).resolve().parent.parent
     files = [root / "README.md", root / "CHANGELOG.md"] + sorted((root / "quartermaster").rglob("*.py"))
     assert [path.name for path in files if "App Store" in path.read_text(encoding="utf-8")] == []
+
+
+def test_a_start_leaves_the_network_and_worker_modules_unloaded_until_they_are_used():
+    heavy = ("ssl", "http.client", "urllib.request", "http.server", "multiprocessing", "email.parser")
+    code = "import sys, quartermaster.ui.app; print(' '.join(m for m in %r if m in sys.modules))" % (heavy,)
+    done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parent.parent,
+                          capture_output=True, text=True, timeout=60, check=True)
+    assert done.stdout.split() == []
+
+
+def test_on_gh0st_os_a_newer_store_version_says_to_refresh_the_store_first(tmp_path):
+    web = Web(store=registry(dict(OURS, version="1.1.1")))
+    assert check("1.1.0", web, gh0st=True) == (
+        STORE, "1.1.1", "1.1.1 is ready. Open the Store, press R to refresh, then 7 to update.")
+    assert check("1.1.0", web, gh0st=False)[2] == "1.1.1 is ready. Open the AppStore and press 7 to update it."
+    assert updates_check.on_gh0st(str(tmp_path)) is True
+    assert updates_check.on_gh0st(str(tmp_path / "none")) is False
