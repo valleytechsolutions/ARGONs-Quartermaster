@@ -179,9 +179,10 @@ class Diagnostics(Details):
         return [("E", ui_message("Export")), ("F/X", ui_message("Scroll")), ("Esc", ui_message("Back"))]
 
     def rows(self, app):
+        from quartermaster.system.wifi_software import snapshot
         found = diagnostics.collect(app.cfg, app.hw.adapters, app.drive, app.clock_health,
                                     player=getattr(app, "player", None), recon=app.recon,
-                                    stalled=getattr(app.hw, "stalled", ()))
+                                    stalled=getattr(app.hw, "stalled", ()), wifi_software=snapshot())
         rows = [(ui_message("Version"), found["version"]), (ui_message("Peak RAM"), "%.1f MiB" % found["peak_process_mib"]),
                 (ui_message("Errors"), str(sum(found["error_counts"].values()))),
                 ("", self.result or ui_message("Export a report after stopping the scan. Download it through Phone setup."), MUTED),
@@ -235,6 +236,8 @@ class Diagnostics(Details):
                      (ui_message("Stopped"), str(counts["stopped"]))]
         from quartermaster.ui.wifi_availability import rows as availability_rows
         rows += availability_rows(found.get("radios", []))
+        from quartermaster.ui.wifi_availability import software_rows
+        rows += software_rows(found.get('wifi_software'))
         rows += priority_rows(found.get("channel_priority"))
         return rows
 
@@ -246,9 +249,10 @@ class Diagnostics(Details):
         if app.wardriving or app.recon_running or app.fox_running or app._drive_waits:
             app.toast(ui_message("Stop the scan before exporting diagnostics"), AMBER)
             return True
+        from quartermaster.system.wifi_software import snapshot
         found = diagnostics.collect(app.cfg, app.hw.adapters, app.drive, app.clock_health,
                                     player=getattr(app, "player", None), recon=app.recon,
-                                    stalled=getattr(app.hw, "stalled", ()))
+                                    stalled=getattr(app.hw, "stalled", ()), wifi_software=snapshot())
         self.busy, self.result = True, ui_message("Saving report…")
 
         def save():

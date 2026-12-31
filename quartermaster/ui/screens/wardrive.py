@@ -47,9 +47,22 @@ def radio_name(app):
 
 
 def gps_help(app):
+    if header_gps_paused(app):
+        return ui_message("Open Switch cap to use header GPS, or connect a USB GPS.")
     if app.square or not getattr(getattr(app, "cap", None), "cardputer", True):
         return ui_message("Plug in a USB GPS or connect a receiver through gpsd.")
     return ui_message("Plug in a USB GPS, the LoRa cap or a Grove GPS.")
+
+
+def header_gps_paused(app):
+    """Explain an absent receiver without hiding independent USB reception."""
+    fix = app.gps.snapshot()
+    return (bool(getattr(app, '_cap_startup_reason', ''))
+            and getattr(app, 'cardputer', False)
+            and app.cfg.get('gps_source', 'auto') in ('auto', '/dev/ttyS0', '/dev/serial0')
+            and not fix.get('valid') and fix.get('source', 'none') == 'none'
+            and not any(port.get('kind') == 'usb' and port.get('likely')
+                        for port in app.hw.gps_ports))
 
 
 def gps_wait(app, s):
@@ -74,6 +87,8 @@ def gps_wait(app, s):
         return detail, ui_message("Give it a clear view of the sky.")
     if plugged:
         return plugged[0]["label"] + ui_message(" found"), ui_message("Waiting for it to send a position.")
+    if header_gps_paused(app):
+        return ui_message("Header GPS is paused"), gps_help(app)
     return ui_message("No GPS found"), gps_help(app)
 
 
@@ -134,6 +149,8 @@ class Wardrive(Screen):
             return ui_message("No usable GPS fix. Keeping local records only."), AMBER
         if not waiting and not fix.get("valid"):
             if fix.get("source", "none") == "none":
+                if header_gps_paused(app):
+                    return ui_message("Header GPS is paused. See Hardware > Switch cap."), AMBER
                 return ui_message("No GPS found. Logging pauses until one has a fix."), AMBER
             return ui_message("GPS fix lost. Logging pauses until it is back."), AMBER
         if not waiting and s["gps_weak"]:
@@ -154,6 +171,8 @@ class Wardrive(Screen):
         if s["ble_error"] and s["ble_error"] != STARTING:     # a scan starting again is not a problem to show
             return s["ble_error"], AMBER
         if not app.square and (s.get("lora") or {}).get("state") == mesh.FAILED:
+            if not s["lora"].get("opened", True):
+                return ui_message("The %s could not start. See Hardware.") % radio_name(app), AMBER
             return ui_message("The %s stopped listening. See Hardware.") % radio_name(app), AMBER
         if not app.square and s.get("lora") is not None and not app.cfg.get("country_set"):
             return ui_message("LoRa uses the %s band. Set your country in Settings.") % sx1262.region_name(

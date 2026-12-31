@@ -63,6 +63,10 @@ fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
     systemctl enable --now quartermaster-radio.socket || true
+    if [ -f /usr/lib/systemd/system/quartermaster-update-resume.service ]; then
+        # Not started here: it runs only at a system start that follows an interrupted DIY app update.
+        systemctl enable quartermaster-update-resume.service || true
+    fi
 fi
 if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || true

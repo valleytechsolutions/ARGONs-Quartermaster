@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.17
+
+Everything from Quartermaster 1.5.17 that runs on a Raspberry Pi. Install it from **Settings > Check for updates**.
+
+- **RTL-SDR Blog V4L.** Matched receiver tools ship with the app and are used automatically only while a Blog V4L is plugged in. Other receivers keep the system tools. Reception on a real V4L is not confirmed yet.
+- **Choose RTL-SDR or HackRF for Listen**, with AM broadcast presets where the receiver supports them. The receiver, mode, gain and frequency are kept across restarts.
+- **Clearer USB aircraft receivers:** ADSBee USB and HackRF USB have plain names.
+- **6 GHz on tri-band adapters.** The package now brings wireless-regdb, which holds each country's allowed channels, and the image build checks the MT7921AU and MT7925U drivers and firmware. Diagnostics explains a missing 6 GHz band. Linux enables no 6 GHz channel until the Pi has a Wi-Fi country, so set one in Raspberry Pi Imager (Localisation) or with `raspi-config`.
+- **Long drives do less repeated work:** reused record slots, fewer repeated Bluetooth snapshots and faster grouped alerts, with the same logs.
+- **USB radios that come back are shared again** after they finish a scan.
+- **Hardware and node details open** without the CardputerZero-only files.
+- **Cleaner recovery:** a node's serial port is freed after a failed open, upload keys are written safely, and an upload is retried when the site's address is briefly missing.
+- **Mesh names stay text** in the mesh summary spreadsheet.
+
 ## 1.5.16
 
 ARGON's Quartermaster is now Quartermaster 1.5.16, with everything from the DIY Raspberry Pi builds, and a new screen made for touch.

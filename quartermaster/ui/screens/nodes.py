@@ -620,9 +620,11 @@ class NodeDetail(Screen, ListMixin):
         actions = self.actions(node, app)
         self.clamp(len(actions), self.VISIBLE)
         word, color = node_word(node)
-        from quartermaster.ui.scout_gpio import recovery_required, recovery_view
-        interrupted = recovery_required(app, node)
-        automatic = recovery_view(app, node)
+        interrupted, automatic = False, None
+        if getattr(app, "cardputer", False) is True:
+            from quartermaster.ui.scout_gpio import recovery_required, recovery_view
+            interrupted = recovery_required(app, node)
+            automatic = recovery_view(app, node)
         if automatic:
             word, color = automatic["word"], automatic["color"]
         elif interrupted:

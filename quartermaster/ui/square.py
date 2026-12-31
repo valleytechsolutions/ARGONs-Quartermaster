@@ -1023,10 +1023,11 @@ class SquareUI:
         elif isinstance(screen, screens.Logs):
             self.logs(c, app, screen)
         elif isinstance(screen, screens.Updates):
-            state, text = app.update_state()
+            state, text = app.update_state()[0], screen.words(app)
             y = self.paragraph(c, ui_message("Version %s") % __version__, self.top + 3, GOLD)
-            self.paragraph(c, ui_message("Checking…") if state in ("busy", "") else text, y + 3, face=self.small)
-            foot = "OK check · K2 back"
+            self.paragraph(c, ui_message("Checking…") if state in ("busy", "") and app._update_notice is None
+                           else text, y + 3, face=self.small)
+            foot = "OK install · K2 back" if app.update_offer else "OK check · K2 back"
         elif isinstance(screen, sky_screens.AircraftList):
             self.aircraft(c, app, screen)
             foot = "OK details · K3 actions" if screen.chosen is not None else "K2 back · K3 actions"

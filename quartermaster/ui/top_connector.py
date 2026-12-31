@@ -63,6 +63,11 @@ def save_request(app, mode, *, boot=None):
         return False
     if mode not in ("usb", "gpio", "scout"):
         return False
+    from quartermaster.system import cap_startup
+    reason = cap_startup.setting_reason('top_connector_mode', mode)
+    if reason:
+        app.toast(reason, AMBER, 7)
+        return False
     if scout_route.legacy_present():
         app.toast(ui_message("Legacy FLOW2 needs its separate host migration first."), AMBER, 6)
         return False
@@ -95,6 +100,10 @@ def save_serial_request(app, enabled, *, boot=None):
     reason = busy_reason(app)
     if reason:
         app.toast(reason, AMBER, 6)
+        return False
+    from quartermaster.system import cap_startup
+    if cap_startup.owns_header():
+        app.toast(cap_startup.OWNED, AMBER, 7)
         return False
     if scout_route.legacy_present():
         app.toast(ui_message("Legacy FLOW2 needs its separate host migration first."), AMBER, 6)
@@ -172,6 +181,10 @@ class TopConnector(Screen, ListMixin):
                 app.toast(reason, AMBER, 6)
                 return True
             mode = self.CHOICES[self.index][0]
+            from quartermaster.system import cap_startup
+            if cap_startup.owns_header():
+                app.toast(cap_startup.OWNED, AMBER, 7)
+                return True
             if mode == "serial":
                 enabled = app.cfg.get("top_port") != "node"
                 detail = (ui_message("Power off before wiring. Use matching C5 firmware and verified RX/TX, power and GND contacts. UART GPS cannot share these pins.")

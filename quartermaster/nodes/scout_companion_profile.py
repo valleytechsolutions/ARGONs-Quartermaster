@@ -84,6 +84,15 @@ def host_ready(*, cardputer=False, root=Path("/"), require_usb_disabled=True):
     if cardputer is not True or os.name != "posix":
         return False, "CardputerZero only"
     root = Path(root).absolute()
+    from quartermaster.system import cap_startup
+    blocker = cap_startup.header_reason(root=root)
+    if blocker:
+        return False, blocker
+    from quartermaster.system import cap_runtime_state
+    runtime = cap_runtime_state.status(root=root)
+    if runtime is not None and (runtime.get("blocked") or runtime.get("runtime_pending") or
+                                runtime.get("runtime_profile") != "scout"):
+        return False, runtime.get("reason") or "LoRa runtime ownership is active; use Switch cap before Scout"
     if os.path.lexists(root / FLOW_MARKER):
         return False, "FLOW2 profile is configured"
     if not (root / "proc/device-tree/model").is_file():
@@ -109,6 +118,15 @@ def candidate(*, cardputer=False, root=Path("/")):
 def approved(*, cardputer=False, root=Path("/"), owner=0, cfg=None):
     if cardputer is not True or os.name != "posix" or type(owner) is not int or owner < 0:
         return None
+    from quartermaster.system import cap_startup
+    if cap_startup.header_reason(root=root, owner=owner):
+        return None
+    from quartermaster.system import cap_runtime_state
+    runtime = cap_runtime_state.status(root=root, owner=owner)
+    if runtime is not None:
+        if runtime.get("blocked") or runtime.get("runtime_pending") or runtime.get("runtime_profile") != "scout":
+            return None
+        return candidate(cardputer=True, root=root)
     from quartermaster.nodes import scout_route
     mode = scout_route.effective(cfg or {}, boot=scout_route.boot_id(root))
     if mode in ("usb", "gpio"):

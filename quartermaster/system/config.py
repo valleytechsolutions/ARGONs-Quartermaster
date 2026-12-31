@@ -54,8 +54,8 @@ SECTIONS = [
         ("adsb", ui_message("Aircraft (ADS-B)"), [("auto", ui_message("Auto")), (True, ui_message("On")), (False, ui_message("Off"))],
          ui_message("Logs aircraft with the selected receiver. Auto listens when it is plugged in. Sent to WDGWars and Wardrift "
          "only.")),
-        ("adsb_source", ui_message("Aircraft source"), [("auto", ui_message("Default (RTL / system)")), ("hackrf", ui_message("HackRF (experimental)")),
-                                                     ("adsbee", ui_message("ADSBee USB (experimental)"))],
+        ("adsb_source", ui_message("Aircraft source"), [("auto", ui_message("Default (RTL / system)")), ("hackrf", ui_message("HackRF")),
+                                                     ("adsbee", ui_message("ADSBee USB"))],
          ui_message("Default keeps RTL-SDR and system feeds. HackRF uses HRF mode. ADSBee reads decoded aircraft over USB.")),
         ("adsb_hackrf_serial", ui_message("HackRF receiver"), [("", ui_message("Only connected HackRF"))],
          ui_message("Choose the receiver for aircraft. With more than one HackRF, select its serial. No RF amplifier or antenna power.")),
@@ -234,7 +234,7 @@ DEFAULTS.update(min_rssi=-100, rssi_step=4, relog_meters=25, relog_seconds=30, b
 # What Listen may be set to. The same lists as in quartermaster.sdr.listen, which is a layer above this one.
 LISTEN_HZ = (24_000_000, 1_766_000_000)
 LISTEN_MODES = ("am", "nfm", "wfm")
-LISTEN_STEPS = (0, 5000, 8333, 12500, 25000, 100000, 200000, 1000000)
+LISTEN_STEPS = (0, 5000, 8333, 9000, 10000, 12500, 25000, 100000, 200000, 1000000)
 LISTEN_GAINS = (-1, 0, 77, 144, 197, 254, 297, 338, 372, 402, 445, 496)
 LISTEN_VOLUMES = ("low", "medium", "high")
 LISTS = ("ignore", "recon_categories", "nodes", "drive_alert_types", "drive_alert_mute", "drive_watch",
@@ -402,8 +402,19 @@ def load(path=PATH):
     if type(data.get("sdr_ppm")) is int and -200 <= data["sdr_ppm"] <= 200:
         cfg["sdr_ppm"] = data["sdr_ppm"]
     # Where Listen was left: a frequency a stick can tune, and settings from the lists Listen offers.
+    receiver = data.get("listen_receiver")
+    if isinstance(receiver, str) and (receiver == "" or re.fullmatch(r"(?:rtl|hackrf):[A-Za-z0-9_.:@-]{1,128}", receiver)):
+        cfg["listen_receiver"] = receiver
+    if data.get("listen_hf") in ("auto", "direct"):
+        cfg["listen_hf"] = data["listen_hf"]
+    if type(data.get("listen_hackrf_gain")) is int and data["listen_hackrf_gain"] in (0, 16, 32, 48, 64, 80):
+        cfg["listen_hackrf_gain"] = data["listen_hackrf_gain"]
     hz = data.get("listen_hz")
-    if type(hz) is int and (hz == 0 or LISTEN_HZ[0] <= hz <= LISTEN_HZ[1]):
+    # "Only connected receiver" has no saved identity, but can still select an
+    # HF-capable RTL-SDR or HackRF. Retain the supported range here; Listen
+    # validates the actual attached receiver before starting or retuning it.
+    bounds = (100_000, 6_000_000_000)
+    if type(hz) is int and (hz == 0 or bounds[0] <= hz <= bounds[1]):
         cfg["listen_hz"] = hz
     for key, allowed in (("listen_mode", LISTEN_MODES), ("listen_step", LISTEN_STEPS), ("listen_gain", LISTEN_GAINS),
                          ("listen_volume", LISTEN_VOLUMES), ("listen_squelch", tuple(range(10)))):
@@ -514,7 +525,8 @@ def save(cfg, path=PATH):
                                            "scout_companion_enabled", "top_connector_mode", "top_connector_previous",
                                            "top_connector_after_boot", "top_connector_uart_previous",
                                            "top_connector_uart_after_boot", "wardrift_reporter", "wardrift_sequence",
-                                           "jcmk_core", "radio_assignments"]
+                                           "jcmk_core", "radio_assignments", "listen_receiver",
+                                           "listen_hf", "listen_hackrf_gain"]
     old = _read(path)
     if old:
         _write(_backup(path), json.dumps(old, indent=1) + "\n")

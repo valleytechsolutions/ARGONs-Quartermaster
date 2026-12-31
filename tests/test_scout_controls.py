@@ -46,6 +46,15 @@ def forbid_io(patch, app):
     patch.setattr(hardware, "set_top_usb", forbidden)
 
 
+def test_switch_cap_action_stays_visible_with_connect_and_check(rig, drawn, tmp_path):
+    app, rig = rig
+    app.push(scout_link.ScoutLinkStatus(ONE))
+    text = screen_text(app, drawn)
+    assert "Switch cap" in text and "Check GPIO" in text and "Back" in text
+    assert "Connect C5" in text
+    app.compose().save(tmp_path / "scout-cap-switch-entry.png")
+
+
 @pytest.mark.parametrize("mode", ["usb", "gpio", "scout", "auto"])
 def test_saved_scout_always_has_gpio_check_and_own_controls(rig, monkeypatch, drawn, mode):
     app, rig = rig
@@ -65,7 +74,7 @@ def test_saved_scout_always_has_gpio_check_and_own_controls(rig, monkeypatch, dr
         assert isinstance(app.screen, scout_link.ScoutLinkStatus)
         text = " ".join(screen_text(app, drawn).split())
         assert "Header USB is enabled." in text
-        assert app.screen.hints(app) == [("R", "Check GPIO"), ("Esc", "Back")]
+        assert app.screen.hints(app) == [("R", "Check GPIO"), ("S", "Switch cap"), ("Esc", "Back")]
         press(app, "R", "ENTER", "T")
         assert isinstance(app.screen, scout_link.ScoutLinkStatus)
         assert app.cfg == before and app.gps.snapshot() == gps and len(rig.bus.ports) == opened
@@ -118,7 +127,7 @@ def test_busy_state_keeps_status_but_has_no_connect_action(rig, monkeypatch, blo
         forbid_io(patch, app)
         page = scout_link.ScoutLinkStatus(ONE)
         app.push(page)
-        assert page.hints(app) == [("R", "Check GPIO"), ("Esc", "Back")]
+        assert page.hints(app) == [("R", "Check GPIO"), ("S", "Switch cap"), ("Esc", "Back")]
         press(app, "ENTER", "R")
         assert app.screen is page
 

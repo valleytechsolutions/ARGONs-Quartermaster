@@ -122,6 +122,7 @@ def test_aio_startup_preserves_scan_settings_and_uses_existing_gps_reader(tmp_pa
     from quartermaster.logbook.gnss import GPS
     from quartermaster.modes import engine
     from quartermaster.ui import app as app_module
+    from quartermaster.system import update_client
 
     monkeypatch.setattr(__main__.os, "umask", lambda _: None)
     assessment, model, dev, values = configured(tmp_path, profile)
@@ -164,11 +165,13 @@ def test_aio_startup_preserves_scan_settings_and_uses_existing_gps_reader(tmp_pa
         assert options["pi_aio"] == assessment and isinstance(options["cap"], sx1262.AioCap)
         assert options["cap"].receive_only and not options["cap"].cardputer
         assert options["cap"].setup_reason == ""
-        instance = Mock(logs_dir=tmp_path)
+        instance = Mock(logs_dir=tmp_path, _update_target=None)
         seen.append(instance)
         return instance
 
     monkeypatch.setattr(app_module, "App", create)
+    monkeypatch.setattr(update_client, "handoff", lambda *args, **kwargs:
+                        pytest.fail("Ordinary AIO startup must not start an update"))
     assert __main__.main(["--display", profile, "--pi-aio-config", str(path), "--no-splash"]) == 0
     assert cfg == before and len(seen) == 1 and not opened[0].exists()
     seen[0].run.assert_called_once()

@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parents[1]
@@ -27,7 +28,9 @@ COPYRIGHT = ("ARGON's Quartermaster, Quartermaster for the Argon POD 2.8 inch di
              "Adult device names, services and maker data from the buttplug.io device list, Copyright (c) "
              "2016-2023 Nonpolynomial Labs, LLC (BSD-3-Clause).\n"
              "The LoveSpouse command advert from the Adult Toys app of Mayhem for the PortaPack "
-             "(GPL-2.0-or-later).\n\n")
+             "(GPL-2.0-or-later).\n"
+             "RTL-SDR tools and library 2.0.3 from Osmocom rtl-sdr (GPL-2.0-or-later), with their license and "
+             "corresponding source in quartermaster/assets/sdr/rtl-runtime.\n\n")
 UNITS = ("quartermaster-radio.socket", "quartermaster-radio.service", "quartermaster@.service",
          "argons-quartermaster-update.service")
 POLKIT = "50-argons-quartermaster.rules"
@@ -36,14 +39,16 @@ CARDPUTER_ONLY = frozenset(("nodes/scout_status.py", "nodes/scout_usb.py", "node
                             "nodes/scout_poll.py", "nodes/scout_port.py", "nodes/scout_managed.py",
                             "nodes/scout_profile.py", "nodes/scout_companion.py", "nodes/scout_companion_profile.py",
                             "nodes/scout_companion_transport.py", "ui/scout_usb.py", "ui/scout_gpio.py",
-                            "ui/scout_link.py", "nodes/scout_route.py", "ui/top_connector.py"))
+                            "ui/scout_link.py", "nodes/scout_route.py", "ui/top_connector.py", "ui/lora_cap.py",
+                            "ui/cap_switch.py", "system/cap_profile_client.py"))
 # rtl-sdr brings rtl_adsb for aircraft, the stick's udev rules and the TV driver blacklist, and starts no service.
 # usb-modeswitch turns adapters that first show a driver disc into Wi-Fi adapters. The firmware packages cover the
 # Realtek, MediaTek and Atheros USB Wi-Fi adapters Quartermaster knows. python3-pyte draws Settings > Terminal.
 DEPENDS = ("python3 (>= 3.11), python3-pil, python3-numpy, python3-serial, python3-dbus, iw, iproute2, "
-           "ca-certificates, network-manager, adduser, bluez, alsa-utils, rtl-sdr, python3-spidev, "
+           "ca-certificates, network-manager, adduser, bluez, alsa-utils, rtl-sdr, libusb-1.0-0, python3-spidev, "
            "python3-smbus | python3-smbus2, python3-libgpiod, python3-cryptography, usb-modeswitch, "
-           "python3-rpi-lgpio | python3-rpi.gpio, python3-gpiozero, python3-lgpio, python3-pyte, util-linux")
+           "python3-rpi-lgpio | python3-rpi.gpio, python3-gpiozero, python3-lgpio, python3-pyte, util-linux, "
+           "wireless-regdb")
 WIFI_FIRMWARE = ("firmware-realtek", "firmware-mediatek", "firmware-atheros")
 CONFLICTS = "quartermaster, quartermaster-pi"
 
@@ -76,6 +81,11 @@ def app_ignore(folder, names):
 
 
 def build(out):
+    sys.path.insert(0, str(HERE))
+    from quartermaster.system import receive_demod, rtl_tools
+    receive_demod.validate_package(root=HERE / "quartermaster/assets/sdr/receive-demod",
+                                   source=HERE / "quartermaster/sdr/native/receive_demod.c")
+    rtl_tools.validate_package(HERE / "quartermaster/assets/sdr/rtl-runtime")
     release = version()
     stage = Path(tempfile.mkdtemp(prefix="deb-"))
     stage.chmod(0o755)
@@ -87,6 +97,10 @@ def build(out):
         launcher.chmod(0o755)
         app_dir = stage / "usr/lib/quartermaster/app"
         shutil.copytree(HERE / "quartermaster", app_dir / "quartermaster", ignore=app_ignore)
+        for native in (app_dir / "quartermaster/assets/sdr/receive-demod").glob("*/receive-demod"):
+            native.chmod(0o755)
+        for native in (app_dir / "quartermaster/assets/sdr/rtl-runtime").glob("*/bin/*"):
+            native.chmod(0o755)
         lib = stage / "usr/lib/quartermaster"
         shutil.copy2(HERE / "packaging" / "radiod.py", lib / "radiod.py")
         copy_linux_text(HERE / "packaging" / "argon-update.py", lib / "argon-update.py")

@@ -26,7 +26,7 @@ from quartermaster.logbook.tracker import distance_m
 from quartermaster.logbook.timed_position import TimedPositions, timed
 from quartermaster.modes.engine import BANDS, DEFAULT_ROOT, MIN_FREE_BYTES, _ScoutSession, _stop_deep, _stop_source
 from quartermaster.radio import selected_scan, deepscan, shared_scan
-from quartermaster.radio.ble import BleScanner, fresh_observation, poll_delay
+from quartermaster.radio.ble import BleScanner, SnapshotObservations, fresh_observation, poll_delay
 from quartermaster.system import radio_choices
 from quartermaster.radio.wifi import ScanUnavailable, WifiFleet
 from quartermaster.system import faults, hardware, ownership
@@ -460,7 +460,7 @@ class Recon:
     def _ble_loop(self, session=None, scanner=None):
         session = self._stop if session is None else session
         scanner = self.ble if scanner is None else scanner
-        last_rssi = {}
+        last_rssi = SnapshotObservations()
         interval = self.cfg.get("ble_interval", BLE_INTERVAL)
         while not session.is_set():
             began = time.monotonic()
@@ -473,7 +473,8 @@ class Recon:
                         if not admitted:
                             return
                         self.errors.pop("ble", None)
-                        changed = self._ble_batch(seen, last_rssi)
+                        with last_rssi.snapshot(seen):
+                            changed = self._ble_batch(seen, last_rssi)
                         observed = getattr(scanner, "observed", None)
                         if changed and observed is not None:
                             observed()

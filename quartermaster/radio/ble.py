@@ -1,7 +1,10 @@
 """Bluetooth scanning through BlueZ over D-Bus. It never connects to or pairs with a device."""
 
-from contextlib import suppress
+from array import array
+from bisect import bisect_left
+from contextlib import contextmanager, suppress
 import hashlib
+import struct
 from threading import RLock
 import time
 
@@ -29,6 +32,8 @@ def fresh_observation(item, previous):
               tuple(sorted((str(key), bytes(value)) for key, value in (item.get("service_data") or {}).items())),
               bytes(item.get("raw_ad") or b""), item.get("tx_power"), item.get("appearance"))
     stamp = (item["rssi"], hashlib.blake2s(repr(fields).encode("utf-8", "replace"), digest_size=16).digest())
+    if isinstance(previous, SnapshotObservations):
+        return previous.observe(address, stamp)
     if previous.get(address) == stamp:
         return False
     previous.pop(address, None)
@@ -36,6 +41,132 @@ def fresh_observation(item, previous):
         previous.pop(next(iter(previous)))
     previous[address] = stamp
     return True
+
+
+_STAMP = struct.Struct("!q16s")
+
+
+class SnapshotObservations:
+    """Compact fingerprints for a complete BlueZ cache, without FIFO churn.
+
+    The last complete cache is sorted integer addresses and packed stamps, not
+    retained advertisements. Integer-array search avoids Python per-key loops.
+    A poll marks existing entries in a bitmap and retains only changed stamps.
+    Missing addresses retire only after a fully consumed, valid snapshot. A
+    failed or cancelled poll keeps prior entries and the changes already seen.
+    The small dictionary API used by node reports remains separate.
+    """
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self._keys = array("Q")
+        self._block = b""
+        self._fallback = {}
+        self._seen = self._updates = self._fallback_seen = None
+
+    def __len__(self):
+        return len(self._keys) + len(self._fallback)
+
+    @contextmanager
+    def snapshot(self, records):
+        if self._seen is not None:
+            raise RuntimeError("Bluetooth snapshot already in progress")
+        self._seen = bytearray((len(self._keys) + 7) // 8)
+        self._updates, self._fallback_seen = {}, set()
+        complete = False
+        try:
+            yield
+            complete = bool(getattr(records, "complete", False))
+        finally:
+            self._finish(complete)
+
+    def _find(self, address):
+        index = bisect_left(self._keys, address)
+        return index if index < len(self._keys) and self._keys[index] == address else None
+
+    def observe(self, address, stamp):
+        if self._seen is None:
+            raise RuntimeError("Bluetooth observation outside its snapshot")
+        key = None
+        try:
+            # BlueZ supplies canonical MAC addresses and integer RSSI. Keep an
+            # unusual caller's values exactly rather than round or discard them.
+            raw = bytes.fromhex(address.replace(":", ""))
+            if len(raw) != 6:
+                raise ValueError("noncanonical observation")
+            key = int.from_bytes(raw, "big")
+            if type(stamp[0]) is not int:
+                raise ValueError("noncanonical observation")
+            value = _STAMP.pack(*stamp)
+        except (AttributeError, TypeError, ValueError, OverflowError, struct.error):
+            self._fallback_seen.add(address)
+            old = self._fallback.get(address)
+            if old is None and key is not None:
+                index = self._find(key)
+                value = self._updates.get(key)
+                if value is None and index is not None:
+                    offset = index * _STAMP.size
+                    value = self._block[offset:offset + _STAMP.size]
+                if value is not None:
+                    old = _STAMP.unpack(value)
+            changed = old != stamp
+            self._fallback[address] = stamp
+            return changed
+        index = self._find(key)
+        if index is not None:
+            self._seen[index // 8] |= 1 << (index % 8)
+        old = self._updates.get(key)
+        if old is None and index is not None:
+            offset = index * _STAMP.size
+            old = self._block[offset:offset + _STAMP.size]
+        if address in self._fallback:
+            changed = self._fallback.pop(address) != stamp
+            self._updates[key] = value
+            return changed
+        if old == value:
+            return False
+        self._updates[key] = value
+        return True
+
+    def _finish(self, complete):
+        try:
+            block, updates, seen = self._block, self._updates, self._seen
+            count = len(self._keys)
+            all_seen = not complete or all(
+                seen[index // 8] & (1 << (index % 8)) for index in range(count))
+            if updates or not all_seen:
+                # Merge in order; unchanged polls allocate no new byte block.
+                # Sorting only changed addresses avoids a full tuple list on
+                # every poll, even when BlueZ retains a large drive history.
+                changed = iter(sorted(updates))
+                key = next(changed, None)
+                result = bytearray()
+                keys = array("Q")
+                for index, address in enumerate(self._keys):
+                    offset = index * _STAMP.size
+                    while key is not None and key < address:
+                        keys.append(key)
+                        result.extend(updates[key])
+                        key = next(changed, None)
+                    if key == address:
+                        keys.append(key)
+                        result.extend(updates[key])
+                        key = next(changed, None)
+                    elif not complete or seen[index // 8] & (1 << (index % 8)):
+                        keys.append(address)
+                        result.extend(block[offset:offset + _STAMP.size])
+                while key is not None:
+                    keys.append(key)
+                    result.extend(updates[key])
+                    key = next(changed, None)
+                self._keys, self._block = keys, bytes(result)
+            if complete and self._fallback:
+                self._fallback = {key: value for key, value in self._fallback.items()
+                                  if key in self._fallback_seen}
+        finally:
+            self._seen = self._updates = self._fallback_seen = None
 
 
 def poll_delay(interval, began, now):
@@ -63,6 +194,8 @@ class _DeviceRecords:
         self._items = iter(objects.items())
         self._prefix = str(adapter_path).rstrip("/") + "/"
         self._record = record
+        self.complete = False
+        self._valid = True
 
     def __iter__(self):
         return self
@@ -76,7 +209,9 @@ class _DeviceRecords:
                 try:
                     return self._record(device)
                 except Exception:
+                    self._valid = False
                     faults.note("Reading a Bluetooth device")
+            self.complete = self._valid
             self.close()
         raise StopIteration
 

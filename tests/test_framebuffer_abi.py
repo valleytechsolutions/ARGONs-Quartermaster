@@ -193,6 +193,23 @@ def test_clear_failure_still_closes_mapping_and_descriptor_once(monkeypatch):
     assert fake.mappings[0].closes == 1 and fake.closed == [91]
 
 
+@pytest.mark.parametrize('word_bytes', [4, 8])
+def test_approved_handoff_retains_progress_but_releases_display_ownership(monkeypatch, word_bytes):
+    fake = fake_device(monkeypatch, word_bytes)
+    screen = display.FramebufferDisplay()
+    screen.show(Image.new('RGB', (4, 3), 'blue'))
+    frame = bytes(fake.mappings[0].data)
+    # No final framebuffer write is necessary during a handoff, even when
+    # drawing has failed. The helper must still inherit no display resources.
+    fake.mappings[0].fail = True
+    screen.close(clear=False)
+    screen.close()
+    assert fake.mappings[0].data == frame
+    assert fake.mappings[0].closes == 1 and fake.closed == [91]
+    with pytest.raises(OSError, match='closed'):
+        screen.show(Image.new('RGB', (4, 3)))
+
+
 def test_entry_reports_ioctl_error_and_returns_failure_without_starting_controls(monkeypatch, capsys):
     from quartermaster import __main__ as entry
     from quartermaster.system import config

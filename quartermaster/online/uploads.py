@@ -48,6 +48,7 @@ JOB_POLL_BACKOFF = (5, 10, 20, 30, 60)
 JOB_POLL_LIMIT = 30
 MAX_PASS_REQUESTS = 64
 MAX_MANUAL_FAILURES = 5
+MISSING_LIMIT = 5  # Answers of "not here" in a row before a file counts as refused: about 20 minutes.
 CERTIFICATE_DATE = ("Certificate date check failed. Check device date/time and internet time sync. "
                     "If correct, the site may need to renew its certificate.")
 _DATE_ERRORS = (CERTIFICATE_DATE, "The clock is not set yet. Will try again")
@@ -65,13 +66,14 @@ def log_paths(folder):
 
 class Outcome:
     """What a site did with a file. sent: confirmed mesh nodes, or confirmed Wardrift aircraft parts."""
-    __slots__ = ("state", "detail", "ref", "sent", "counts", "job", "pending")
+    __slots__ = ("state", "detail", "ref", "sent", "counts", "job", "pending", "missing")
 
     def __init__(self, state, detail="", ref="", sent=0, counts=None, job=None, pending=False):
         self.state, self.detail, self.ref, self.sent = state, str(detail)[:160], str(ref)[:64], sent
         self.counts = counts
         self.job = job
         self.pending = pending
+        self.missing = False  # The upload address itself was not there, which says nothing about the file.
 
     def __repr__(self):
         return "Outcome(%r, %r, %r)" % (self.state, self.detail, self.ref)
@@ -152,6 +154,10 @@ def _refused(site, status, data):
         return Outcome(AUTH, "%s did not accept the key" % site)
     if status in (408, 425, 429) or status >= 500:
         return Outcome(RETRY, "%s is busy (%d). Will try again" % (site, status))
+    if 300 <= status < 400 or status == 404:
+        outcome = Outcome(RETRY, "%s upload address is unavailable (%d). Will try again" % (site, status))
+        outcome.missing = True
+        return outcome
     if status == 413:
         return Outcome(REJECTED, "%s says the file is too large" % site)
     return Outcome(REJECTED, "%s refused the file (%d)%s" % (site, status, ": " + reason if reason else ""))
@@ -1244,6 +1250,7 @@ class Uploader:
         self._pass = threading.Lock()
         self._with_rows = set()
         self._job_polls = {}
+        self._missing = {}
         self._polling = False
         self._last_polled_job = None
         self._job_waiting = False
@@ -1508,6 +1515,7 @@ class Uploader:
                             extra["counts"] = entry.get("counts")
                         requests += 1
                         outcome = self.sender(service, path, accounts, self.endpoints, **extra)
+                        self._count_missing(path.name, service, outcome)
                         if outcome.state == RETRY and not getattr(outcome, "pending", False):
                             self._ordinary_retry = True
                         if service == "wdgwars":
@@ -1544,6 +1552,17 @@ class Uploader:
                 self.current = None
                 self.current_action = ""
             return retry
+
+    def _count_missing(self, name, service, outcome):
+        """A short outage must not refuse a file, and an address that stays away must not hold up the ones after it."""
+        if not getattr(outcome, "missing", False):
+            self._missing.pop((name, service), None)
+            return
+        count = self._missing[name, service] = self._missing.get((name, service), 0) + 1
+        if count >= MISSING_LIMIT:
+            self._missing.pop((name, service))
+            outcome.state = REJECTED
+            outcome.detail = outcome.detail.replace("Will try again", "Tried %d times" % count)
 
     def marks(self, name, accounts=None):
         """Per site: "done", "rejected", "waiting", "" when no key is saved for it, or "none": not a file for it."""

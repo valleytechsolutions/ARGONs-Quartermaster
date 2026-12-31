@@ -349,7 +349,8 @@ class App:
                  uploader=None, hw=None, accounts_path=None, config_path=None, tester=uploads.test,
                  setup=SetupServer, nodes=None, flasher_class=flasher.Flasher, updates=updates_check.check, cap=None,
                  viewer=None, intro=None, stats=None, fox=None, stick=None, launcher_link=None, top_board=None,
-                 diy_hat=None, scout_profile=None, wifi_names=None, pi_aio=None, top_connector_fault=False):
+                 diy_hat=None, scout_profile=None, wifi_names=None, pi_aio=None, top_connector_fault=False,
+                 cap_startup_reason=''):
         self.display, self.keyboard, self.gps, self.cfg = display, keyboard, gps, cfg
         self._restored = cfg.pop("config_restored", None)
         set_theme(cfg.get("theme"))
@@ -365,16 +366,29 @@ class App:
         self.cardputer = getattr(display, "profile", None) == "cardputer"
         self._top_connector_effective = "auto"
         self._top_connector_boot = ""
-        self._top_connector_fault = self.cardputer and top_connector_fault is True
+        self._cap_startup_reason = cap_startup_reason if self.cardputer and isinstance(cap_startup_reason, str) else ''
+        self._cap_remembered_profile = None
+        self._top_connector_fault = self.cardputer and (top_connector_fault is True or bool(self._cap_startup_reason))
         self._scout_profile = scout_profile if self.cardputer else None
         self.companion_top_reserved = False
         if self.cardputer:
             from quartermaster.nodes import scout_route
+            from quartermaster.system import cap_preference_state, cap_runtime_state
+            from quartermaster.system import cap_startup
+            preference = cap_preference_state.status()
+            if preference is not None:
+                self._cap_remembered_profile = preference.get('remembered_profile')
+            self._cap_startup_reason = self._cap_startup_reason or cap_startup.configuration_reason(cfg) or cap_startup.header_reason()
+            self._top_connector_fault = self._top_connector_fault or bool(self._cap_startup_reason)
+            runtime = cap_runtime_state.status()
+            if self._cap_startup_reason or runtime is not None and (runtime.get("blocked") or runtime.get("runtime_pending") or
+                                        runtime.get("runtime_profile") != "scout"):
+                self._scout_profile = None
             self._top_connector_boot = scout_route.boot_id()
             self._top_connector_effective = scout_route.effective(cfg, boot=self._top_connector_boot)
             if self._top_connector_effective in ("usb", "gpio"):
                 self._scout_profile = None
-            self.companion_top_reserved = scout_route.reserved(
+            self.companion_top_reserved = bool(self._cap_startup_reason) or scout_route.reserved(
                 self._scout_profile, cfg, cardputer=True, boot=self._top_connector_boot)
         self.waveshare = profile in ("st7735-128", "st7789-240")
         self.diy_hat = diy_hat if self.waveshare else None
@@ -406,6 +420,8 @@ class App:
                 self.gps.allow_uart = False
             if self.companion_top_reserved or self._top_connector_fault:
                 self.nodes.reserve_top_port()
+                if self._cap_startup_reason:
+                    self.gps.allow_uart = False
             else:
                 self.nodes.set_top_port(self._top_serial_enabled)
         if hasattr(self.nodes, "scout_platform"):
@@ -457,8 +473,12 @@ class App:
         self.flash_job = None
         self.updates = updates
         self.update, self._update_ask, self._update_at = None, None, 0.0
+        self.update_version, self.update_offer, self.update_problem = None, None, ''
+        self._update_target, self._update_notice = None, None
+        self._update_restart = (profile, None)
         self.update_watch = selfupdate.Watch()
         self.restart_for, self._restart_told = None, False
+        self._cap_profile_target, self._cap_profile_watch = None, None
         self._announced, self._nodes_at = set(), None
         self._cap_state = None
         self._plugs, self._plugs_at = None, None
@@ -507,6 +527,28 @@ class App:
         self._scout_auto_connected = False
         self._scout_auto_failed_at = None
         self.launcher = launcher_link if launcher_link is not None else launcher.Awake()
+        if self.cardputer:
+            from quartermaster.system import cap_profile_client
+            result = cap_profile_client.notice()
+            if result is not None and result.get('requested_action') == 'restore' and result.get('ready') \
+                    and not result.get('blocked') and not self._cap_startup_reason:
+                result = None  # A verified restore has no pending fitted-cap choice.
+            if result is None and self._cap_startup_reason and not cap_startup.expected_pause(self._cap_startup_reason):
+                result = cap_profile_client.failure(self._cap_startup_reason, 'startup_blocked')
+                from quartermaster.system import cap_preference_state
+                preference = cap_preference_state.status()
+                if preference is not None and preference.get('remembered_profile') in cap_profile_client.TARGETS:
+                    result['intended_profile'] = preference['remembered_profile']
+            if result is not None:
+                from quartermaster.ui.cap_switch import CapSwitch
+                self._cap_profile_watch = cap_profile_client.Watch()
+                self._cap_profile_watch.value = result
+                self.stack.append(CapSwitch(result.get('requested_profile') or result.get('intended_profile') or
+                                            result.get('prepared_profile'), result=result))
+        from quartermaster.system import update_client
+        self._update_notice = update_client.notice()
+        if self._update_notice is not None:
+            self.stack.append(screens.Updates())
 
     @property
     def screen(self):
@@ -617,6 +659,37 @@ class App:
     def quit(self):
         self.running = False
 
+    def cap_profile_status(self, refresh=False):
+        from quartermaster.system import cap_profile_client as client
+        if not self.cardputer or not client.context_ready(self.config_path):
+            return client.failure(ui_message('Cap switching needs the installed Cardputer app and its standard settings.'))
+        if self._cap_profile_watch is None:
+            self._cap_profile_watch = client.Watch()
+        return self._cap_profile_watch.read(refresh=refresh)
+
+    def cap_profile_request(self, target):
+        """Confirmed intent only; main hands off after every app resource closes."""
+        from quartermaster.system import cap_profile_client as client
+        from quartermaster.ui.top_connector import busy_reason
+        reason = busy_reason(self)
+        if reason:
+            self.toast(reason, AMBER, 6)
+            return False
+        if target not in client.TARGETS or not client.context_ready(self.config_path):
+            self.toast(client.UNAVAILABLE, AMBER, 6)
+            return False
+        if self.restart_for is not None or self._update_target is not None:
+            self.toast(ui_message('Finish the app update before preparing a cap profile.'), AMBER, 6)
+            return False
+        status = self.cap_profile_status(refresh=True)
+        if status.get('runtime_supported') is not True or status.get('can_remember', status.get('can_activate')) is not True \
+                or status.get('blocked') and status.get('can_remember') is not True:
+            self.toast(status.get('preference_reason') or status.get('runtime_reason') or status.get('reason') or client.UNAVAILABLE, AMBER, 6)
+            return False
+        self._cap_profile_target = target
+        self.running = False
+        return True
+
     def ask_quit(self):
         if self.flashing():
             return self.toast(ui_message("Wait until the board is flashed"), AMBER)
@@ -683,6 +756,18 @@ class App:
         c.text_center(W // 2, 78, text, font("bold", 11), GOLD)
         self.display.show(c.image)
         self._deaf = True
+
+    def cap_handoff_frame(self, target):
+        """A passive transition frame retained while the closed app hands off."""
+        from quartermaster.ui.cap_switch import NAMES
+        if target not in NAMES:
+            raise ValueError('Unknown cap handoff target')
+        c = Canvas()
+        c.text_center(W // 2, 30, ui_message("SWITCH CAP"), font("bold", 12), GOLD)
+        c.text_center(W // 2, 62, ui_message("Switching to %s") % NAMES[target], font("bold", 14), TEXT)
+        c.text_center(W // 2, 94, ui_message("Please wait for Quartermaster to reopen."), font("ui", 10), MUTED)
+        c.text_center(W // 2, 113, ui_message("No system reboot is needed."), font("ui", 10), MUTED)
+        return c.image
 
     def save(self):
         try:
@@ -807,6 +892,11 @@ class App:
                     value = adsbee.serial_number(value) if value else ""
                 except ValueError:
                     return self.toast(ui_message("Choose a connected ADSBee receiver"), AMBER, 5)
+        if self.cardputer:
+            from quartermaster.system import cap_startup
+            conflict = cap_startup.setting_reason(key, value)
+            if conflict:
+                return self.toast(conflict, AMBER, 7)
         if self.companion_top_reserved and key in ("top_usb", "top_board", "top_module"):
             return self.toast(ui_message("Paused") + " · Pingequa Companion", AMBER, 5)
         if key in ("top_board", "top_module"):
@@ -1512,17 +1602,103 @@ class App:
         ask = object()
 
         def work():
+            offer, problem, version = None, '', None
             try:
-                state, _, text = self.updates()
+                state, version, text = self.updates()
+                from quartermaster.system import update_client
+                from quartermaster.online import update_release
+                platform = update_client.installed_platform()
+                if state in (updates_check.STORE, updates_check.GITHUB) and platform is not None:
+                    try:
+                        offer = update_release.fetch(platform, version)
+                    except update_release.ReleaseError as exc:
+                        problem = update_client.reason(str(exc))
+                    except (OSError, ValueError):
+                        problem = 'This release cannot be verified for in-app installation.'
             except Exception:
                 faults.note("Update check")
                 state, text = updates_check.UNKNOWN, updates_check.UNKNOWN_TEXT
             if self._update_ask is ask:
                 self.update = (state, text)
+                self.update_version, self.update_offer, self.update_problem = version, offer, problem
             self.call_soon(lambda: None)
         self.update, self._update_ask, self._update_at = ("busy", ""), ask, time.monotonic()
+        self.update_offer, self.update_problem = None, ''
         self.dirty = True
         threading.Thread(target=work, daemon=True, name="update-check").start()
+
+    def update_blocked(self):
+        """The same refusal is checked before and after the confirmation dialog."""
+        if self.wardriving or self._drive_waits or getattr(self.drive, 'state', '') == 'stopping':
+            return 'Stop the wardrive before installing an update.'
+        if self.recon_running or getattr(self.recon, 'state', '') == 'stopping' or self.fox_running:
+            return 'Stop recording and Recon before installing an update.'
+        if self.node_mode() or getattr(self.nodes, 'owner', None) is not None:
+            return 'Stop node mode before installing an update.'
+        if self.flashing():
+            return 'Wait for flashing to finish.'
+        if self._finisher is not None and self._finisher.is_alive():
+            return 'Wait for the log to finish saving.'
+        if getattr(self.sticks, 'holder', ''):
+            return 'Close the active radio tool before installing an update.'
+        if any(node.get('connected') and any(node.get(key) for key in ('hub', 'updating', 'pairing'))
+               for node in self.nodes.known() + self.nodes.found()):
+            return 'Stop hub and node operations before installing an update.'
+        if self.cardputer:
+            from quartermaster.ui import scout_gpio
+            if self.scout_connecting() or scout_gpio.recovery_busy(self) or scout_gpio.active_checks(self):
+                return 'Wait for the Scout operation to finish.'
+        if self.restart_for is not None or self._cap_profile_target is not None:
+            return 'Finish the pending app operation first.'
+        return ''
+
+    def confirm_update(self):
+        reason = self.update_blocked()
+        if reason:
+            self.toast(reason, AMBER, 6)
+            return False
+        offer = self.update_offer
+        if offer is None:
+            return False
+        self.confirm('Install %s?' % offer['version'],
+            ('The screen can stay dark for a few minutes. ' if self.square else 'This can take a few minutes. ') +
+            'Keep power connected. The app reopens by itself. Settings and logs stay.',
+            'Install', lambda: self.update_request(offer))
+        return True
+
+    def update_request(self, offer):
+        from quartermaster import __version__
+        from quartermaster.system import update_client
+        from quartermaster.online import update_release
+        reason = self.update_blocked()
+        platform = update_client.installed_platform()
+        if reason:
+            self.toast(reason, AMBER, 6)
+            return False
+        if (offer is not self.update_offer or platform is None or offer.get('platform') != platform
+                or not update_release.version(offer.get('version'))
+                or not updates_check.newer(offer['version'], __version__)):
+            self.toast('Check for a verified newer release before installing.', AMBER, 6)
+            return False
+        try:
+            update_client.restart_arguments(*self._update_restart, platform=platform)
+        except ValueError as exc:
+            self.toast(str(exc), AMBER, 6)
+            return False
+        self._update_target = (platform, offer['version'])
+        self.running = False
+        return True
+
+    def update_handoff_frame(self, version):
+        """What a display that stays on shows while the closed app updates."""
+        if self.square:
+            return self.square.notice('Updating to %s. Keep power connected.' % version)
+        c = Canvas()
+        c.text_center(W // 2, 30, 'APP UPDATE', font("bold", 12), GOLD)
+        c.text_center(W // 2, 62, 'Updating to %s' % version, font("bold", 14), TEXT)
+        c.text_center(W // 2, 94, ui_message("Please wait for Quartermaster to reopen."), font("ui", 10), MUTED)
+        c.text_center(W // 2, 113, 'Keep power connected.', font("ui", 10), MUTED)
+        return c.image
 
     def update_state(self):
         """(state, words) of the last check. One with no answer after UPDATE_SECONDS counts as offline, because the
@@ -1683,14 +1859,16 @@ class App:
         if reserved:
             self._cap.cap.reserved = True
             self._cap.cap.state = sx1262.ABSENT
-        self.top_usb = topusb.TopUsb(self._cap.cap, reserved=reserved)
+        from quartermaster.system import cap_startup
+        remembered_cap = self.cardputer and cap_startup.owns_header()
+        self.top_usb = topusb.TopUsb(self._cap.cap, reserved=reserved or remembered_cap)
         if self.cardputer:
             from quartermaster.nodes.scout_route import usb_wanted
             self.top_usb.want = usb_wanted(self.cfg, mode=self._top_connector_effective)
             # This route belongs to USB even before its switch is enabled.
             # Suppress header LoRa only; USB LoRa sticks remain eligible.
-            self._cap.cap.usb_selected = self.top_usb.want
-            if self.top_usb.want and not reserved:
+            self._cap.cap.usb_selected = self.top_usb.want and not remembered_cap
+            if self.top_usb.want and not reserved and not remembered_cap:
                 self._cap.cap.state = sx1262.USB_ACTIVE
         else:
             self.top_usb.want = bool(self.cfg.get("top_usb"))
@@ -2348,8 +2526,18 @@ class App:
                    CLOSING_SECONDS)
 
     def booted(self):
+        from quartermaster.system import cap_startup
+        paused = cap_startup.expected_pause(self._cap_startup_reason)
+        if self._cap_startup_reason and not paused:
+            return  # An uncertain owner still needs an explicit inspection.
+        if self.cardputer:  # Other packages leave the cap screens out.
+            from quartermaster.ui.cap_switch import CapSwitch
+            if isinstance(self.screen, CapSwitch) and self.screen.result is not None:
+                return  # Keep an explicit handoff result visible without changing Auto start.
         if self.cfg.get("auto_start"):
             self.start_wardrive(ask=False)
+        elif paused:
+            self.toast(ui_message("Header paused; open Switch cap when needed"), GOLD, 7)
         elif not accounts.ready(self.accounts()):
             self.toast(ui_message("Add your upload keys under Settings > Keys"), GOLD, 5)
         if self._restored:
@@ -2480,6 +2668,10 @@ class App:
     def shutdown(self):
         try:
             self._shutdown()
+        except BaseException:
+            self._cap_profile_target = None
+            self._update_target = None
+            raise
         finally:
             try:
                 self.wifi_names.close()
@@ -2487,14 +2679,32 @@ class App:
                 try:
                     self.top_board.close()
                 finally:
-                    self.launcher.close(preserve=self.restart_for is not None)
+                    self.launcher.close(preserve=self.restart_for is not None or self._cap_profile_target is not None
+                                        or self._update_target is not None)
 
     def _shutdown(self):
+        if self._cap_profile_watch is not None and not self._cap_profile_watch.close():
+            if self._update_target is not None:
+                import logging
+                logging.getLogger(__name__).warning('Update cancelled: the cap status worker has not stopped')
+            if self._cap_profile_target is not None:
+                import logging
+                logging.getLogger(__name__).warning('Cap activation cancelled: the profile status worker has not stopped')
+            self._cap_profile_target = None
+            self._update_target = None
         if self.cardputer and getattr(self, "_scout_gpio_workers", ()):
             from quartermaster.ui.scout_gpio import cancel_and_wait
             if not cancel_and_wait(self):
+                if self._update_target is not None:
+                    import logging
+                    logging.getLogger(__name__).warning('Update cancelled: Scout cleanup has not finished')
                 # Never replace the process while a cancelled Scout check still owns its port.
+                if self._cap_profile_target is not None:
+                    import logging
+                    logging.getLogger(__name__).warning('Cap activation cancelled: Scout cleanup has not finished')
                 self.restart_for = None
+                self._cap_profile_target = None
+                self._update_target = None
         self.biscuit.stop(wait=True)
         self.jcmk.stop(wait=True)
         if self.wardriving:

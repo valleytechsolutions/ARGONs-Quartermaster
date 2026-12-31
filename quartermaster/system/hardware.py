@@ -142,7 +142,7 @@ USB_ADAPTERS = {
     "0e8d:7925": "MT7925 tri-band Wi-Fi 7",
     "3574:6211": "COMFAST CF-952AX (MT7921AU tri-band)",
     "0846:9060": "Netgear A8000 (MT7921AU tri-band)",
-    "0846:9065": "Netgear A7500 (MT7921AU tri-band)",
+    "0846:9065": "Netgear A7500 (dual-band Wi-Fi 6)",
     "35bc:0107": "TP-Link TXE50UH (MT7921AU tri-band)",
     "0e8d:7612": "ALFA AWUS036ACM (MT7612U dual-band)",
     "0e8d:7610": "MT7610U dual-band (ALFA AWUS036ACHM)",

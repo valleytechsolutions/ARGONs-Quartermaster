@@ -78,6 +78,13 @@ def preflight(*, cardputer=False, root=Path("/"), require_power=True, require_us
     """Read-only checks before mapping GPIO. Never resolve a conflict by force."""
     _require(cardputer is True and os.name == "posix", "CardputerZero only")
     root = Path(root)
+    from quartermaster.system import cap_startup
+    _require(not cap_startup.header_reason(root=root), "Remembered cap ownership is not ready; use Switch cap before Scout")
+    from quartermaster.system import cap_runtime_state
+    runtime = cap_runtime_state.status(root=root)
+    _require(runtime is None or not runtime.get("blocked") and not runtime.get("runtime_pending") and
+             runtime.get("runtime_profile") == "scout",
+             "LoRa runtime ownership is active or unverified; use Switch cap before Scout")
     dt = root / "proc/device-tree"
     _require((dt / "model").read_bytes() == b"Raspberry Pi Compute Module 0 Rev 1.0\0",
              "CardputerZero model not verified")

@@ -7,3 +7,12 @@ packaging/prerm text eol=lf
 
 # The update helper runs as root and is started directly through its shebang.
 packaging/argon-update.py text eol=lf
+
+# Packaged receiver tools are verified by hash and must keep their exact bytes.
+quartermaster/assets/sdr/rtl-runtime/*/bin/* binary
+quartermaster/assets/sdr/rtl-runtime/*/lib/* binary
+quartermaster/assets/sdr/rtl-runtime/*.tar.xz binary
+quartermaster/assets/sdr/rtl-runtime/COPYING text eol=lf
+quartermaster/assets/sdr/rtl-runtime/*/runtime.json text eol=lf
+quartermaster/vendor/pingequa_sync2w/* text eol=lf
+quartermaster/assets/node/scout/companion/LICENSE text eol=lf

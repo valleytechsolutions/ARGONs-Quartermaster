@@ -9,6 +9,76 @@ import tempfile
 import threading
 
 
+def scout_power_startup(rails, profile, *, cardputer=False, paused=False):
+    """A confirmed Scout owns top power independently of the chosen GPS."""
+    if not cardputer or paused:
+        return None, ''
+    from quartermaster.nodes.scout_companion import runtime_power_claim
+    from quartermaster.system.power import RAILS
+    try:
+        return runtime_power_claim(rails, profile, cardputer=True), ''
+    except OSError as exc:
+        # Keep USB GPS available without repeating the failed top write.
+        rails.paths = [path for path in rails.paths if path != RAILS[0]]
+        return None, str(exc)
+
+
+def handoff_cap_request(app, worker):
+    """Activate only after the app and its GPS owner have completed shutdown."""
+    target = getattr(app, '_cap_profile_target', None)
+    if target is None:
+        return False
+    import logging
+    if worker.is_alive():
+        logging.getLogger(__name__).warning('Cap activation cancelled: GPS cleanup has not finished; no helper was started')
+        return False
+    from quartermaster.system import cap_profile_client, faults
+    try:
+        cap_profile_client.handoff(target, action='remember')
+    except OSError:
+        faults.note('Cap activation handoff')
+    else:
+        logging.getLogger(__name__).warning('Cap activation cancelled: the installed app handoff was unavailable')
+    return False
+
+
+def handoff_update_request(app, worker):
+    """The shared updater is eligible only after normal owners and GPS stop."""
+    target = getattr(app, '_update_target', None)
+    if target is None:
+        return False
+    import logging
+    if worker.is_alive():
+        logging.getLogger(__name__).warning('Update cancelled: GPS cleanup has not finished; no installer was started')
+        return False
+    from quartermaster.system import update_client, selfupdate
+    try:
+        update_client.handoff(*target, *app._update_restart)
+    except (OSError, ValueError):
+        logging.getLogger(__name__).exception('Update handoff failed before the installer started')
+    import json
+    os.environ[update_client.NOTICE] = json.dumps(update_client.failure(
+        'The update could not start. The existing app has reopened.', uncertain=False, restart_safe=True))
+    selfupdate.restart(argv=update_client.restart_arguments(*app._update_restart))
+    return False
+
+
+def restart_linked_app(app, worker, display, cleanup):
+    """Keep the existing DIY display link while normal resources shut down."""
+    from quartermaster.system import selfupdate
+    with display.link.dup() as link:
+        cleanup.close()
+        link.set_inheritable(True)
+        os.environ['QUARTERMASTER_HAT_FD'] = str(link.fileno())
+        try:
+            if getattr(app, '_update_target', None) is not None:
+                handoff_update_request(app, worker)
+            else:
+                selfupdate.restart()
+        finally:
+            os.environ.pop('QUARTERMASTER_HAT_FD', None)
+
+
 def main(argv=None, *, scout_profile=None):
     parser = argparse.ArgumentParser(prog="quartermaster", description="Quartermaster wardriver")
     parser.add_argument("--display", choices=("argon-pod", "cardputer", "st7735-128", "st7789-240", "r36max"),
@@ -34,10 +104,16 @@ def main(argv=None, *, scout_profile=None):
     handheld = args.display == "r36max"
     argon = args.display == "argon-pod"
     cfg = config.load()
-    aio = None
     if args.pi_aio_config and (cardputer or handheld or argon):
         print("The Pi AIO profile is only available on Waveshare DIY builds.", file=sys.stderr)
         return 2
+    cap_startup_reason = ''
+    if cardputer:
+        # Confirm a new boot's fitted cap before profile discovery, TopBoard,
+        # probes, GPIO power or GPS. This gate never restores automatically.
+        from quartermaster.system import cap_startup
+        cap_startup_reason = cap_startup.begin(probe=args.probe, cfg=cfg)
+    aio = None
     if not cardputer and not handheld and not argon:
         from quartermaster.system import pi_aio
         try:
@@ -59,9 +135,9 @@ def main(argv=None, *, scout_profile=None):
     if cardputer:
         from quartermaster.nodes import scout_route
         connector_mode = scout_route.effective(cfg)
-        if connector_mode in ("usb", "gpio"):
+        if connector_mode in ("usb", "gpio") or cap_startup_reason:
             scout_profile = None
-    if cardputer and scout_profile is None and connector_mode not in ("usb", "gpio"):
+    if cardputer and not cap_startup_reason and scout_profile is None and connector_mode not in ("usb", "gpio"):
         from quartermaster.nodes.scout_profile import approved
         scout_profile = approved(cardputer=True) if connector_mode == "auto" else None
         if scout_profile is None:
@@ -69,13 +145,13 @@ def main(argv=None, *, scout_profile=None):
             scout_profile = companion_approved(cardputer=True, cfg=cfg)
     companion_top_reserved = False
     if cardputer:
-        companion_top_reserved = scout_route.reserved(scout_profile, cfg, cardputer=True)
+        companion_top_reserved = bool(cap_startup_reason) or scout_route.reserved(scout_profile, cfg, cardputer=True)
     board = topboard.TopBoard(cfg.get("top_board", "standard"), module=cfg.get("top_module", "none"),
                              cardputer=cardputer and not companion_top_reserved)
     usb_gps_serial = os.environ.get("QUARTERMASTER_USB_GPS_SERIAL", "")
 
     def gps_ports():
-        ports = hardware.gps_candidates(cardputer=cardputer and not board.active)
+        ports = hardware.gps_candidates(cardputer=cardputer and not board.active and not cap_startup_reason)
         if board.gps_enabled:
             port = board.gps_port()
             if port:
@@ -97,7 +173,9 @@ def main(argv=None, *, scout_profile=None):
             print("wifi  (not starting)  %s  usb=%s  port=%s  %s" % (title, adapter["usb_id"], adapter["port"], detail))
         for port in gps_ports():
             print("gps   %(path)s  %(label)s" % port)
-        if companion_top_reserved:
+        if cap_startup_reason:
+            print("top   %s" % cap_startup_reason)
+        elif companion_top_reserved:
             print("top   Pingequa Companion approved; top USB and LoRa cap probes paused")
         elif board.gps_enabled:
             print("top   PALPack selected; USB scanner + GPIO GPS, manual power; LoRa cap probes paused")
@@ -114,7 +192,7 @@ def main(argv=None, *, scout_profile=None):
                                                            stick.port, stick.serial or "-"))
         return 0
 
-    connector_fault = cardputer and connector_mode != "auto" and scout_route.legacy_present()
+    connector_fault = bool(cap_startup_reason) or cardputer and connector_mode != "auto" and scout_route.legacy_present()
     if cardputer and connector_mode == "gpio" and not connector_fault:
         connector_fault = not scout_route.prepare_accessories()
     if cardputer and connector_mode == "scout" and not connector_fault:
@@ -127,13 +205,15 @@ def main(argv=None, *, scout_profile=None):
     if not cardputer and cfg.get("gps_source") == "/dev/ttyS0":
         cfg["gps_source"] = "auto"  # A setting carried over from a Cardputer's Cap / Grove connector.
     linked_hat = not cardputer and not handheld and not argon and "QUARTERMASTER_HAT_FD" in os.environ
+    preserve_cap_frame = False
     with ExitStack() as cleanup:
         try:
             if cardputer:
                 from quartermaster.ui.display import FramebufferDisplay
                 from quartermaster.ui.keys import EvdevInput
                 display = FramebufferDisplay()
-                cleanup.callback(display.close)
+                cleanup.callback(lambda: display.close(clear=False)
+                                 if preserve_cap_frame and not worker.is_alive() else display.close())
                 keyboard = EvdevInput()
             elif handheld:
                 from quartermaster.ui.r36max import HandheldIO
@@ -191,11 +271,19 @@ def main(argv=None, *, scout_profile=None):
         except OSError:
             pass
         from quartermaster.system.power import RAILS
-        rails = Rails(()) if board.gps_enabled else Rails(RAILS[1:]) if board.active else Rails() if cardputer else Rails(())
+        rails = Rails(()) if cap_startup_reason or board.gps_enabled else Rails(RAILS[1:]) if board.active else Rails() if cardputer else Rails(())
         cleanup.callback(rails.restore_all)
         cleanup.callback(board.close)
         board.prepare()
+        scout_power, power_error = scout_power_startup(rails, scout_profile, cardputer=cardputer,
+                                                       paused=bool(cap_startup_reason))
+        if scout_power is not None:
+            cleanup.callback(rails.restore, scout_power)
+        if power_error:
+            cap_startup_reason, connector_fault = power_error, True
         gps = GPS(cfg.get("gps_source", "auto"), candidates=gps_ports, rails=rails, power=cfg.get("gps_power", True))
+        if cap_startup_reason:
+            gps.allow_uart = False
         if cardputer and not board.active:
             # Reserve the UART before the first GPS search. USB GPS remains
             # eligible; an explicit UART GPS preference blocks C5 Serial.
@@ -222,6 +310,8 @@ def main(argv=None, *, scout_profile=None):
             extra["scout_profile"] = scout_profile
         if connector_fault:
             extra["top_connector_fault"] = True
+        if cap_startup_reason:
+            extra["cap_startup_reason"] = cap_startup_reason
         cap = sx1262.Cap(rails, cardputer=cardputer, reserved=board.active or companion_top_reserved or connector_fault)
         if aio is not None:
             extra["pi_aio"] = aio
@@ -230,6 +320,7 @@ def main(argv=None, *, scout_profile=None):
                   hw=HardwareWatch(gps_ports=gps_ports, **watch),
                   cap=cap,
                   updates=None if handheld else updates, **extra)
+        app._update_restart = (args.display, args.pi_aio_config)
         wigle.prune_empty(app.logs_dir)
 
         def stop(*_):
@@ -241,17 +332,26 @@ def main(argv=None, *, scout_profile=None):
         if replaced and replaced != __version__:
             app.toast("Updated from %s to %s." % (replaced, __version__), GREEN, 6)
         app.run()
-        if linked_hat and isinstance(getattr(app, "restart_for", None), str):
-            # The app is updating in place. Keep only the HAT link across this exec.
-            with display.link.dup() as link:
-                cleanup.close()
-                link.set_inheritable(True)
-                os.environ["QUARTERMASTER_HAT_FD"] = str(link.fileno())
-                try:
-                    selfupdate.restart()
-                finally:
-                    os.environ.pop("QUARTERMASTER_HAT_FD", None)
+        if cardputer and getattr(app, '_cap_profile_target', None) in ('scout', 'lora'):
+            try:
+                display.show(app.cap_handoff_frame(app._cap_profile_target))
+                preserve_cap_frame = True
+            except Exception:
+                faults.note('Cap handoff display')
+        update = getattr(app, '_update_target', None)
+        if update is not None and (cardputer or linked_hat):
+            try:
+                display.show(app.update_handoff_frame(update[1]))
+                preserve_cap_frame = cardputer
+            except Exception:
+                faults.note('Update display')
+        if linked_hat and (isinstance(getattr(app, "restart_for", None), str) or
+                           getattr(app, '_update_target', None) is not None):
+            restart_linked_app(app, worker, display, cleanup)
             return 0
+    handoff_update_request(app, worker)
+    if cardputer:
+        handoff_cap_request(app, worker)
     if isinstance(getattr(app, "restart_for", None), str):
         selfupdate.restart()
     if argon and getattr(app, "power_off", None):

@@ -33,7 +33,7 @@ def entries(app):
     fits = getattr(app.cap, "cardputer", not app.square) or getattr(app.cap, "usb_supported", False)
     found = tuple(entry for entry in ENTRIES if entry[0] != "lora" or fits)
     if getattr(app, "cfg", {}).get("adsb_source") == "hackrf":
-        return tuple((*entry[:3], ui_message("Aircraft with the selected HackRF (experimental)"))
+        return tuple((*entry[:3], ui_message("Aircraft with the selected HackRF"))
                      if entry[0] == "aircraft" else entry for entry in found)
     if getattr(app, "cfg", {}).get("adsb_source") == "adsbee":
         return tuple((*entry[:3], ui_message("Decoded aircraft with the selected ADSBee USB receiver"))

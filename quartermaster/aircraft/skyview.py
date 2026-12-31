@@ -32,7 +32,7 @@ import time
 from quartermaster.aircraft import adsb, adsbee, hackrf, mode_s
 from quartermaster.logbook import wigle
 from quartermaster.logbook.gnss import gps_epoch
-from quartermaster.system import faults, hardware
+from quartermaster.system import faults, hardware, rtl_tools
 
 STEP_SECONDS = 0.5
 FEED_SECONDS = 2.0
@@ -657,7 +657,7 @@ class Viewer:
         binary = adsb.find_rtl_adsb(self.which)
         if not binary:
             self.state = adsb.NO_TOOLS
-            self._source_detail = ""
+            self._source_detail = rtl_tools.INVALID if rtl_tools.configured() else ""
             return
         if self._failed_at is not None and self.mono() - self._failed_at < RETRY_SECONDS:
             return
@@ -719,7 +719,7 @@ class Viewer:
             self._source_detail = str(exc) if isinstance(exc, hackrf.Unavailable) else "Could not start HackRF reception"
             self._failed_at = self.mono()
             return
-        self._hackrf_serial, self._source_detail = device["serial"], "Listening with HackRF (experimental)"
+        self._hackrf_serial, self._source_detail = device["serial"], "Listening with HackRF"
 
     def _connect_adsbee(self):
         receiver = self._adsbee

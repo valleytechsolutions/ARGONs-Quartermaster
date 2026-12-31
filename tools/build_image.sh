@@ -427,6 +427,18 @@ for index in "$mnt"/lib/modules/*/modules.dep; do
         grep -o 'default_state=[0-9]*' | tail -n 1)" default_state=1
 done
 check "a kernel was checked for the radio switch" "$([ "$kernels" -gt 0 ] && echo yes || echo no)" yes
+# A tri-band adapter needs its driver in every kernel, its firmware and the country rules. Fail the build without them.
+for index in "$mnt"/lib/modules/*/modules.dep; do
+    kernel=$(basename "$(dirname "$index")")
+    for driver in mt7921u mt7925u; do
+        check "$driver driver with $kernel" "$(in_chroot modinfo -k "$kernel" -F name "$driver" 2>/dev/null || true)" "$driver"
+    done
+done
+for file in mediatek/WIFI_RAM_CODE_MT7961_1.bin mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin \
+            mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin \
+            regulatory.db regulatory.db.p7s; do
+    check "firmware file $file" "$(in_chroot test -s "/lib/firmware/$file" && echo yes || echo no)" yes
+done
 check "NetworkManager has Wi-Fi switched on" "$(grep -s '^WirelessEnabled=' \
     "$mnt/var/lib/NetworkManager/NetworkManager.state" | grep -v '=true$' | tr '\n' ' ')" ""
 check "the image sets no Wi-Fi country" "$(grep -c 'cfg80211\.ieee80211_regdom=' "$mnt/boot/firmware/cmdline.txt")" 0

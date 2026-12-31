@@ -27,7 +27,7 @@ import time
 
 from quartermaster.aircraft import adsbee, hackrf, mode_s
 from quartermaster.logbook import recovery, wigle
-from quartermaster.system import faults, hardware
+from quartermaster.system import faults, hardware, rtl_tools
 
 POLL_SECONDS = 5.0
 JOURNAL_SECONDS = 30.0
@@ -106,11 +106,15 @@ def _find(name, paths, which):
 
 
 def find_readsb(which=shutil.which):
+    if rtl_tools.configured():
+        return ""
     return _find("readsb", READSB_PATHS, which)
 
 
 def find_rtl_adsb(which=shutil.which):
-    return _find("rtl_adsb", RTL_ADSB_PATHS, which)
+    if rtl_tools.configured():
+        return rtl_tools.find("rtl_adsb", which) or ""
+    return _find("rtl_adsb", RTL_ADSB_PATHS, lambda name: rtl_tools.find(name, which))
 
 
 def find_hackrf_tools(which=shutil.which):
@@ -1010,7 +1014,7 @@ class Receiver:
         readsb = "" if rtl_adsb else find_readsb(self.which)
         if not rtl_adsb and not (readsb and reads_rtlsdr(readsb, self.runner)):
             self.state = NO_TOOLS
-            self._source_detail = ""
+            self._source_detail = rtl_tools.INVALID if rtl_tools.configured() else ""
             return
         if self._failed_at is not None and not self._unplugged and time.monotonic() - self._failed_at < RETRY_SECONDS:
             return
@@ -1179,7 +1183,7 @@ class Receiver:
             self._source_detail = str(exc) if isinstance(exc, hackrf.Unavailable) else "Could not start HackRF reception"
             self._failed_at = time.monotonic()
             return
-        self._hackrf_serial, self._source_detail = device["serial"], "Listening with HackRF (experimental)"
+        self._hackrf_serial, self._source_detail = device["serial"], "Listening with HackRF"
 
     def _listen(self, binary):
         out = _own_dir(self.out or run_dir())

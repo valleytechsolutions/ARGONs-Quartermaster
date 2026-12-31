@@ -1,6 +1,7 @@
 """LoRa mesh wardriving with the Cap LoRa-1262: the radio, the packets, the nodes, the file and the uploads."""
 
 import base64
+import csv
 import errno
 import gzip
 import hashlib
@@ -341,7 +342,7 @@ def test_a_cap_plugged_in_after_the_start_is_found_by_looking_again(tmp_path, mo
     assert cap.found and cap.look_again() is False
 
 
-def test_the_cap_is_only_looked_for_again_when_it_was_not_found_and_not_too_often(tmp_path, monkeypatch):
+def test_the_cap_does_not_reprobe_an_identified_or_disabled_receiver_or_retry_too_often(tmp_path, monkeypatch):
     (tmp_path / "spidev0.1").write_text("")
     looks = []
 
@@ -353,7 +354,7 @@ def test_the_cap_is_only_looked_for_again_when_it_was_not_found_and_not_too_ofte
     cap.wait(5)
     assert cap.look_again() is False and len(looks) == 1
     monkeypatch.setattr(sx1262, "LOOK_AGAIN_SECONDS", 0.0)
-    for state in (sx1262.FOUND, sx1262.OFF, sx1262.DENIED, sx1262.MISSING, sx1262.BUSY_ELSEWHERE, sx1262.CHECKING):
+    for state in (sx1262.FOUND, sx1262.OFF, sx1262.CHECKING):
         cap.state = state
         assert cap.look_again() is False
     assert len(looks) == 1
@@ -1077,3 +1078,15 @@ def test_a_mesh_journal_that_cannot_be_removed_is_told_when_the_wardrive_is_thro
         unlink(path, missing_ok=missing_ok)
     monkeypatch.setattr(Path, "unlink", refuse)
     assert listener.discard() is False and listener.journal.exists() and listener.count == 0
+
+
+def test_a_node_name_that_looks_like_a_formula_is_plain_text_in_the_summary_only(tmp_path):
+    path = tmp_path / "quartermaster_20261118-110640.mesh.json.gz"
+    store = heard_store()
+    node = next(iter(store.nodes.values()))
+    node.name, node.short_name = '=HYPERLINK("x")', "+1"
+    assert mesh.write(path, store, NOW + 60)
+    row = next(csv.DictReader(mesh.summary_path(path).open(newline="")))
+    values = list(row.values())
+    assert values[2] == "'=HYPERLINK(\"x\")" and values[3] == "'+1" and values[4] == "ROUTER"
+    assert mesh.load(path)["nodes"][0]["name"] == '=HYPERLINK("x")'

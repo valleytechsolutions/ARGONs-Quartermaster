@@ -81,6 +81,17 @@ def serial_enabled(cfg, *, reserved=False, boot=None):
 
 def gpio_allowed(app):
     """Use session-start selection, never a preference saved for a later boot."""
+    if getattr(app, "cardputer", False):
+        if getattr(app, '_top_connector_fault', False) or getattr(app, '_cap_startup_reason', ''):
+            return False
+        from quartermaster.system import cap_startup
+        if cap_startup.header_reason():
+            return False
+        from quartermaster.system import cap_runtime_state
+        runtime = cap_runtime_state.status()
+        if runtime is not None and (runtime.get("blocked") or runtime.get("runtime_pending") or
+                                    runtime.get("runtime_profile") != "scout"):
+            return False
     return (getattr(app, "_top_connector_effective", "auto") not in ("usb", "gpio") and
             not getattr(app, "_top_serial_enabled", False))
 
@@ -88,6 +99,14 @@ def gpio_allowed(app):
 def reserved(profile, cfg, *, cardputer=False, boot=None):
     if cardputer is not True:
         return False
+    from quartermaster.system import cap_startup
+    if cap_startup.header_reason():
+        return True
+    from quartermaster.system import cap_runtime_state
+    runtime = cap_runtime_state.status()
+    if runtime is not None:
+        # Any unverifiable in-flight ownership blocks discovery in both drivers.
+        return runtime.get("blocked") or runtime.get("runtime_pending") or runtime.get("runtime_profile") != "lora"
     mode = effective(cfg, boot=boot)
     if mode in ("usb", "gpio"):
         return False

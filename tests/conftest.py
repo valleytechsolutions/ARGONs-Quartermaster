@@ -17,6 +17,13 @@ _umask = os.umask
 
 
 @pytest.fixture(autouse=True)
+def no_real_wifi_software_query(monkeypatch):
+    """Software support reports also use injected facts, never host queries."""
+    from quartermaster.system import wifi_software
+    monkeypatch.setattr(wifi_software, 'snapshot', lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def no_real_wifi_regulatory_query(monkeypatch):
     """Read-only country diagnostics also use injected data, never the host's radios."""
     from quartermaster.system import wifi_regulatory

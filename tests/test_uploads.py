@@ -538,3 +538,39 @@ def test_an_upload_list_that_cannot_be_saved_is_noted_and_holds_the_uploads_unti
     assert up.run_pass() is False and len(sends) == 2
     again = uploads.Uploader(tmp_path, {}, accounts_path=acc, sender=sender)
     assert again.run_pass() is False and len(sends) == 2
+
+
+@pytest.mark.parametrize("status", [302, 404])
+def test_an_upload_address_that_is_away_is_tried_again_before_the_file_is_refused(site, tmp_path, status):
+    log = make_log(tmp_path / "logs")
+    site.accept_everything()
+    site.replies[("POST", "/api/v2/upload-csv")] = (status, {})
+    up = uploader(tmp_path, site)
+    for _ in range(uploads.MISSING_LIMIT - 1):
+        assert up.run_pass() is True
+        assert up.marks(log.name)["wdgwars"] == "waiting"
+    assert "unavailable (%d). Will try again" % status in up.ledger.entry(log.name, "wdgwars")["detail"]
+    site.accept_everything()
+    assert up.run_pass() is False and up.marks(log.name)["wdgwars"] == "done"
+
+
+def test_an_upload_address_that_stays_away_does_not_hold_up_the_files_behind_it(site, tmp_path):
+    log = make_log(tmp_path / "logs")
+    site.accept_everything()
+    site.replies[("POST", "/api/v2/upload-csv")] = (404, {})
+    up = uploader(tmp_path, site)
+    passes = [up.run_pass() for _ in range(uploads.MISSING_LIMIT)]
+    assert passes == [True] * (uploads.MISSING_LIMIT - 1) + [False]
+    entry = up.ledger.entry(log.name, "wdgwars")
+    assert entry["state"] == uploads.REJECTED and entry["detail"].endswith("(404). Tried 5 times")
+    count = len(site.requests)
+    assert up.run_pass() is False and len(site.requests) == count
+
+
+def test_the_saved_keys_reach_the_disk_before_they_replace_the_old_ones(tmp_path, monkeypatch):
+    steps, sync, replace = [], os.fsync, os.replace
+    monkeypatch.setattr(accounts.os, "fsync", lambda fd: (steps.append("sync"), sync(fd)))
+    monkeypatch.setattr(accounts.os, "replace", lambda *args: (steps.append("replace"), replace(*args)))
+    accounts.save(KEYS, tmp_path / "accounts.json")
+    assert steps == ["sync", "replace"] and accounts.load(tmp_path / "accounts.json") == accounts.load(
+        tmp_path / "accounts.json") and json.loads((tmp_path / "accounts.json").read_text())["wdgwars_key"] == "f" * 64

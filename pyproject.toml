@@ -32,6 +32,7 @@ include = ["quartermaster*"]
 [tool.setuptools.package-data]
 quartermaster = [
     "assets/**/*",
+    "sdr/native/receive_demod.c",
     "vendor/pingequa_sync2w/LICENSE",
     "vendor/pingequa_sync2w/ORIGIN.md",
     "vendor/pingequa_sync2w/sync2w_fast.c",

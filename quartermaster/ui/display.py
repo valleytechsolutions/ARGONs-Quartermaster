@@ -92,16 +92,18 @@ class FramebufferDisplay:
                 self.map.seek(self.offset + y * self.stride)
                 self.map.write(data[y * row:(y + 1) * row])
 
-    def close(self):
+    def close(self, *, clear=True):
+        """Release the framebuffer; an approved handoff may retain its last frame."""
         mapped, fd = self.map, self.fd
         self.map, self.fd = None, None
         try:
             if mapped is not None:
                 try:
-                    row = b"\x00" * (self.width * 2)
-                    for y in range(self.height):
-                        mapped.seek(self.offset + y * self.stride)
-                        mapped.write(row)
+                    if clear:
+                        row = b"\x00" * (self.width * 2)
+                        for y in range(self.height):
+                            mapped.seek(self.offset + y * self.stride)
+                            mapped.write(row)
                 finally:
                     mapped.close()
         finally:

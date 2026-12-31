@@ -48,3 +48,25 @@ def rows(radios):
         result.extend((("", ui_message("OS country is separate from Settings > Country."), MUTED),
                        ("", ui_message("Enabled channels are allowed by Linux, not proof of reception."), MUTED)))
     return result
+
+
+def software_rows(value):
+    """Installed software facts; never claim the running radio loaded a file."""
+    if value is None:
+        return []
+    from quartermaster.system.wifi_software import checked
+    value = checked(value)
+    missing = ui_message('Unknown')
+    packages = value['packages']
+    result = [('', ui_message('Wi-Fi software'), GOLD),
+              (ui_message('Operating system'), ' '.join(value['os'].get(key, '') for key in ('id', 'version')).strip() or missing),
+              ('iw', value['iw'].get('version', missing)),
+              (ui_message('MediaTek firmware'), packages.get('firmware-mediatek', missing)),
+              (ui_message('Regulatory database'), packages.get('wireless-regdb', missing))]
+    if packages.get('gh0st-wifi'):
+        result.append(('gh0st-wifi', packages['gh0st-wifi']))
+    helper = value['installed_helpers'].get('quartermaster')
+    result.append((ui_message('Radio helper'), 'protocol %d / %s' % (helper['protocol'], helper['sha256'][:12])
+                   if helper else missing))
+    result.append(('', ui_message('Installed versions do not prove loaded firmware or reception.'), MUTED))
+    return result

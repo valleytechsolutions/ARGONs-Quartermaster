@@ -73,8 +73,12 @@ class Rails:
         with self._lock:
             return self._switched_at.get(Path(path))
 
-    def on(self, user="gps", paths=None):
-        """Switch on every supply that is off. True when one was switched on just now."""
+    def on(self, user="gps", paths=None, *, strict=False):
+        """Switch on every supply that is off. True when one was switched on just now.
+
+        Strict callers receive read/write errors and must restore their claim
+        even after failure. Other callers retain the existing best-effort behavior.
+        """
         switched = False
         with self._lock:
             for path in self.paths if paths is None else [Path(path) for path in paths]:
@@ -84,12 +88,19 @@ class Rails:
                 try:
                     value = path.read_text().strip()
                     if value == "0":
+                        if strict:
+                            # Retain the known original before a write whose
+                            # failure may leave the resulting state uncertain.
+                            self._original[path] = value
+                            self._users.setdefault(path, set()).add(user)
                         path.write_text("1")
                         self._original[path] = value
                         self._switched_at[path] = time.monotonic()
                         self._users.setdefault(path, set()).add(user)
                         switched = True
                 except OSError:
+                    if strict:
+                        raise
                     continue
         return switched
 

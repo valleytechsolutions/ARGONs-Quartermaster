@@ -374,10 +374,15 @@ class ScoutLinkStatus(Screen):
         if not scout_gpio.supported(app):
             return super().hints(app)
         action = self.connection_action(app)
-        return ([('OK', action)] if action else []) + [("R", ui_message("Check GPIO")), ("Esc", ui_message("Back"))]
+        return ([('OK', action)] if action else []) + [("R", ui_message("Check GPIO")),
+                                                     ("S", ui_message("Switch cap")), ("Esc", ui_message("Back"))]
 
     def handle(self, key, app):
         if not key.repeat and scout_gpio.supported(app):
+            if key == "S":
+                from quartermaster.ui.cap_switch import CapSwitch
+                app.push(CapSwitch("scout"))
+                return True
             if key == "R":
                 self.host_check(app, refresh=True)
                 self.show_check = True

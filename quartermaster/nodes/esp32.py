@@ -1556,7 +1556,7 @@ class NodeManager:
     def _probe_owned(self, real, path, top, generation):
         try:
             port = open_port(path, self.factory, top, self.top_baud)
-        except (OSError, ValueError):
+        except Exception:  # termios.error, from a port unplugged while it opens, is not an OSError.
             if top:
                 self.top_error = "Cannot open adapter UART"
             hardware.let_go_port(real, "node")

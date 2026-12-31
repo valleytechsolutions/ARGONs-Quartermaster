@@ -89,7 +89,7 @@ def channel_priority_status(source):
     return performance.channel_priority_snapshot(getter())
 
 
-def collect(cfg, adapters, drive=None, clock=None, player=None, recon=None, *, stalled=()):
+def collect(cfg, adapters, drive=None, clock=None, player=None, recon=None, *, stalled=(), wifi_software=None):
     """Use already cached hardware information; no shell commands or radio probes."""
     settings = {}
     for key, _, choices, _ in config.SETTINGS:
@@ -101,6 +101,9 @@ def collect(cfg, adapters, drive=None, clock=None, player=None, recon=None, *, s
                         for a in list(adapters)[:performance.MAX_RADIOS]],
              "peak_process_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2),
              "error_counts": faults.counts()}
+    if wifi_software is not None:
+        from quartermaster.system.wifi_software import checked
+        found['wifi_software'] = checked(wifi_software)
     startup = usb_startup_status(stalled)
     if startup:
         found["usb_startup"] = startup

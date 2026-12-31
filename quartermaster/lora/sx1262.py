@@ -49,6 +49,8 @@ MESHTASTIC_SYNC, MESHCORE_SYNC, LORAWAN_SYNC = 0x2B, 0x12, 0x34
 CHECKING, FOUND, ABSENT, MISSING, DENIED, BUSY_ELSEWHERE, OFF = (
     "checking", "found", "absent", "missing", "denied", "busy", "off")
 USB_ACTIVE, USB_UNKNOWN = "header-usb-active", "header-usb-unknown"
+POWER_UNVERIFIED = "power-unverified"
+RETRYABLE = frozenset((ABSENT, MISSING, DENIED, BUSY_ELSEWHERE, USB_ACTIVE, USB_UNKNOWN, POWER_UNVERIFIED))
 
 
 class RadioError(RuntimeError):
@@ -295,6 +297,14 @@ class CapRadio:
         """Power the cap, wake the radio and check that it answers as an SX1262 in LoRa mode."""
         if self._resources is not None:
             return self
+        from quartermaster.system import cap_startup
+        if cap_startup.header_reason():
+            raise RadioError(BUSY_ELSEWHERE)
+        from quartermaster.system import cap_runtime_state
+        runtime = cap_runtime_state.status()
+        if runtime is not None and (runtime.get("blocked") or runtime.get("runtime_pending") or
+                                    runtime.get("runtime_profile") != "lora"):
+            raise RadioError(BUSY_ELSEWHERE)
         if not self.spi_path.exists() or not self.supply.is_file():
             raise RadioError(ABSENT)
         _header_gpio(self.mux)
@@ -316,13 +326,16 @@ class CapRadio:
                 raise RadioError(DENIED) from None
             except OSError:
                 raise RadioError(ABSENT) from None
-            self.rails.on("lora", [self.supply])
             stack.callback(self.rails.restore, "lora")
             try:
-                if self.supply.read_text().strip() == "0":
-                    raise RadioError(DENIED)
-            except OSError:
+                self.rails.on("lora", [self.supply], strict=True)
+                value = self.supply.read_text().strip()
+                if not value.isdecimal() or int(value) <= 0:
+                    raise RadioError(POWER_UNVERIFIED)
+            except PermissionError:
                 raise RadioError(DENIED) from None
+            except (OSError, TypeError, ValueError):
+                raise RadioError(POWER_UNVERIFIED) from None
             time.sleep(0.15)
             try:
                 bus = SMBus(1)
@@ -520,7 +533,8 @@ class CapRadio:
 
 
 WORDS = {CHECKING: "Looking for it", ABSENT: "Not found. Plug it in, then switch on.",
-         MISSING: "Parts are missing. Reinstall Quartermaster.", DENIED: "No permission yet. Restart once.",
+         MISSING: "Parts are missing. Reinstall Quartermaster.", DENIED: "LoRa hardware access denied. Check permissions.",
+         POWER_UNVERIFIED: "Cap power could not be confirmed. Check power and retry.",
          BUSY_ELSEWHERE: "In use by another app", OFF: "Off in Settings",
          USB_ACTIVE: "Header USB is active", USB_UNKNOWN: "Header USB route unavailable"}
 
@@ -595,18 +609,41 @@ class Cap:
             self.usb_selected = False
 
     def look_again(self):
-        """A cap plugged in after the start is found within a few seconds. Only a cap not found is looked for again,
-        and the answer stays Not found until a look says otherwise."""
-        if not self.cardputer or self.reserved or self.usb_selected or self.state != ABSENT or not self.spi.exists():
+        """Retry a missing or temporarily unavailable receiver without taking another owner's pins.
+
+        Permissions, a busy GPIO owner, or an unavailable route can become ready
+        later. Keep the last reason visible until the bounded retry completes.
+        A selected Scout/USB owner and a missing SPI driver remain untouched.
+        """
+        if self.state not in RETRYABLE:
+            return False
+        return self._check_again(force=False)
+
+    def check_again(self):
+        """Explicit idle check; the UI must ensure no live listener owns this cap."""
+        return self._check_again(force=True)
+
+    def _check_again(self, *, force):
+        if not self.cardputer or self.reserved or self.usb_selected or self.state == OFF or not self.spi.exists():
             return False
         with self._again:
+            if not force and self.state not in RETRYABLE:
+                return False
             if self._thread is not None and self._thread.is_alive():
                 return False
-            if time.monotonic() - self._looked < LOOK_AGAIN_SECONDS:
+            if not force and time.monotonic() - self._looked < LOOK_AGAIN_SECONDS:
                 return False
+            previous = self.state
             self._looked = time.monotonic()
+            if force:
+                self.state = CHECKING
             self._thread = threading.Thread(target=self.look, daemon=True, name="lora-cap")
-            self._thread.start()
+            try:
+                self._thread.start()
+            except RuntimeError:
+                self._thread = None
+                self.state = previous
+                return False
         return True
 
     def wait(self, seconds):

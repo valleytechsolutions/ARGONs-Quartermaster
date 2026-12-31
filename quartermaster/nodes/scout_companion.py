@@ -6,6 +6,7 @@ GPIO, change the boot profile, configure GPS, or select a saved node role.
 
 from dataclasses import dataclass, replace
 import math
+from pathlib import Path
 import re
 import time
 
@@ -20,6 +21,7 @@ TRANSPORT = "scout-gpio-sync2w-v1"
 PORT = "/run/quartermaster/scout-companion"
 SOURCE_COMMIT = "b529da7fcae00802cc6e989720292a28fb4833b4"
 FIRMWARE = "0.4.1"
+POWER_SETTLE_SECONDS = 1.5
 _REQUIRED = frozenset(("wifi24", "wifi5", "compat", "noled", "espnow", "hub"))
 _OPTIONAL = frozenset(("ble", "coord1", "obsclock1"))
 _SEMVER = re.compile(r"([0-9]|[1-9][0-9]*)\.([0-9]|[1-9][0-9]*)\.([0-9]|[1-9][0-9]*)")
@@ -132,6 +134,45 @@ class CompanionProfile:
             type(hello.get("plan")) is int and 0 <= hello["plan"] <= 0xffffffff
 
 
+def runtime_power_claim(rails, profile, *, cardputer=False, root=Path("/"), owner=0):
+    """Keep an explicitly confirmed Scout powered for this app's lifetime.
+
+    This is startup preparation, never a discovery or connection-side probe.
+    A current-boot Scout owner and complete host preflight must both pass.
+    Its independent claim survives USB GPS adoption and C5 reconnects; the
+    caller releases the returned token with the same Rails instance on exit.
+    """
+    if cardputer is not True or type(profile) is not CompanionProfile or not profile.valid() or rails is None:
+        return None
+    from quartermaster.system import cap_startup, cap_runtime_state
+    root = Path(root).absolute()
+    if cap_startup.header_reason(root=root, owner=owner):
+        return None
+    state = cap_runtime_state.status(root=root, owner=owner)
+    if (state is None or state.get("blocked") is not False or state.get("runtime_pending") is not False or
+            state.get("runtime_profile") != "scout"):
+        return None
+    from quartermaster.nodes.scout_companion_transport import preflight
+    try:
+        preflight(cardputer=True, root=root, require_power=False)
+    except (OSError, TypeError, ValueError) as exc:
+        raise OSError(_connection_error(exc)) from None
+    path = root / str(hardware.TOP_PORT_POWER).lstrip("/")
+    if path not in [Path(item) for item in rails.paths]:
+        raise OSError("Scout power is unavailable; no GPIO connection opened")
+    claim = object()
+    try:
+        # Strict on() records an OFF original before attempting the write, so
+        # even a failed/uncertain write releases only this app's own claim.
+        rails.on(claim, [path], strict=True)
+        if not rails.retain_on(claim, [path]):
+            raise OSError("Scout power is unavailable; no GPIO connection opened")
+    except (OSError, TypeError, ValueError):
+        rails.restore(claim)
+        raise OSError("Scout power is unavailable; no GPIO connection opened") from None
+    return claim
+
+
 class _OwnedPort:
     """Release only this connection's power and port leases, even on open errors."""
 
@@ -219,6 +260,19 @@ class CompanionConnector:
                 if not self.rails.retain_on(owner, [hardware.TOP_PORT_POWER]):
                     raise ValueError("Scout power is unavailable; no GPIO connection opened")
                 powered = True
+                switched = self.rails.switched_on_at(hardware.TOP_PORT_POWER)
+                if switched is not None:
+                    # Rails timestamps use the real monotonic clock, unlike
+                    # the injectable protocol clock. Manual Connect can
+                    # preempt the boot waiter, so it must honor the same edge.
+                    now = time.monotonic()
+                    if not math.isfinite(switched) or switched > now:
+                        raise ValueError("Scout power is unavailable; no GPIO connection opened")
+                    deadline = switched + POWER_SETTLE_SECONDS
+                    while time.monotonic() < deadline:
+                        check()
+                        time.sleep(min(.05, max(0., deadline - time.monotonic())))
+                    check()
             raw = (self.port_factory or open_port)(cardputer=True, approved_profile=self.profile,
                                                    cancelled=self.cancelled, monotonic=self.monotonic)
             port = _OwnedPort(raw, release)
