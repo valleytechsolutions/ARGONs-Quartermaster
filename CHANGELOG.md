@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.18
+
+Everything from Quartermaster 1.5.18 that runs on a Raspberry Pi. Install it from **Settings > Check for updates**.
+
+- **Scans keep moving on a slow SD card.** Recorded data is still confirmed to storage, but Wi-Fi scans no longer wait for it. If storage falls too far behind, recording pauses new entries and says so, as before.
+- **A long drive is one entry in Logs.** Logs are still saved in parts of up to 8 MB because the upload sites limit file size, but a finished drive shows as one entry: the report covers the whole drive, Upload sends every part and Delete removes every part.
+- **Saving a full log part uses about half the memory**, and the final summary is written faster.
+- **Your own alert sounds are kept after a restart** instead of being converted again, so a busy POD no longer plays a short beep in their place.
+- **A Wi-Fi scan that times out** now names the adapter and says it took too long.
+- **Check for updates** points to Settings > Home Wi-Fi when the POD is offline.
+
 ## 1.5.17
 
 Everything from Quartermaster 1.5.17 that runs on a Raspberry Pi. Install it from **Settings > Check for updates**.

@@ -88,8 +88,8 @@ Open **Settings > Check for updates**. When a newer version is out, tap **Instal
 
 ```sh
 wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/latest/download/SHA256SUMS
-wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/download/v1.5.17/argons-quartermaster_1.5.17_all.deb
-sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./argons-quartermaster_1.5.17_all.deb && sudo reboot
+wget https://github.com/valleytechsolutions/ARGONs-Quartermaster/releases/download/v1.5.18/argons-quartermaster_1.5.18_all.deb
+sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./argons-quartermaster_1.5.18_all.deb && sudo reboot
 ```
 
 After that, every update installs from the app.
